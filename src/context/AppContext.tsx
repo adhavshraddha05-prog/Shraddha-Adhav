@@ -3,6 +3,7 @@ import { createInitialDemoWorkspace } from '../data/demoProjects.ts';
 import { isSupabaseConfigured, supabase } from '../lib/supabase.ts';
 import { calculateFinancialSummary, deriveDefaultFinancialParams } from '../ml/financialEngine.ts';
 import type { ActivityItem, StartupIdeaInput, StartupProject, UserProfile } from '../types/startup.ts';
+import { ensureUuid, generateUuid, isValidUuid } from '../utils/uuid.ts';
 
 export type AppRoute =
   | 'landing'
@@ -44,6 +45,8 @@ interface AppContextValue {
   clearRecoveryMode: () => void;
   projects: StartupProject[];
   projectsLoading: boolean;
+  projectsError: string | null;
+  refreshProjects: () => Promise<void>;
   activities: ActivityItem[];
   activeProjectId: string | null;
   setActiveProjectId: (id: string | null) => void;
@@ -123,7 +126,7 @@ export function normalizeProjectClient(raw: any): StartupProject {
   const now = new Date().toISOString();
 
   return {
-    id: String(raw?.id || `proj-${Date.now()}`),
+    id: ensureUuid(raw?.id),
     userId: String(raw?.userId || ''),
     input: normalizedInput,
     analysis: {
@@ -229,6 +232,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const authInFlightRef = useRef(false);
   const [projects, setProjects] = useState<StartupProject[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -295,6 +299,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const fetchServerProjects = useCallback(async () => {
     setProjectsLoading(true);
+    setProjectsError(null);
     try {
       const res = await apiFetch('/api/projects');
       if (res.ok) {
@@ -308,11 +313,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         );
       } else {
         const errData = await res.json().catch(() => null);
+        const msg =
+          errData?.code === 'SCHEMA_MISSING'
+            ? 'Run supabase_migration.sql in your Supabase SQL Editor to enable project persistence.'
+            : errData?.error || 'Could not load saved startup projects from Supabase.';
+        setProjectsError(msg);
         if (errData?.code === 'SCHEMA_MISSING') {
           pushToast({
             type: 'error',
-            title: 'Database Setup Required',
-            description: 'Run supabase/migrations/20261216_ensure_startup_projects.sql in Supabase SQL Editor.',
+            title: 'Database Migration Required',
+            description: msg,
           });
         } else if (res.status >= 400 && errData?.error) {
           pushToast({
@@ -323,15 +333,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     } catch {
+      const msg = 'Could not reach /api/projects. Check your connection and try again.';
+      setProjectsError(msg);
       pushToast({
         type: 'error',
         title: 'Network error loading projects',
-        description: 'Could not reach /api/projects. Check your connection and try again.',
+        description: msg,
       });
     } finally {
       setProjectsLoading(false);
     }
   }, [pushToast]);
+
+  const refreshProjects = useCallback(async () => {
+    if (isDemoMode) {
+      await loadDemoData();
+      return;
+    }
+    await fetchServerProjects();
+  }, [fetchServerProjects, isDemoMode, loadDemoData]);
 
   // Listen for Supabase auth state changes (including PASSWORD_RECOVERY & token refresh)
   useEffect(() => {
@@ -592,6 +612,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setRecoveryMode(false);
     setUser(null);
     setProjects([]);
+    setProjectsError(null);
     setActivities([]);
     setActiveProjectId(null);
     setRoute('landing');
@@ -647,7 +668,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const normalized = normalizeProjectClient(project);
       if (isDemoMode) {
         const newAct: ActivityItem = {
-          id: `act-${Date.now()}`,
+          id: generateUuid(),
           type: 'analysis',
           projectName: normalized.input.startupName,
           description: `Analyzed concept in ${normalized.analysis.predictedCategory} (${normalized.analysis.investorReadinessScore}/100 readiness)`,
@@ -675,7 +696,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         if (res.ok && data?.project) {
           const savedProject = normalizeProjectClient(data.project);
-          setProjects((prev) => [savedProject, ...prev.filter((p) => p.id !== savedProject.id)]);
+          setProjectsError(null);
+          setProjects((prev) => [
+            savedProject,
+            ...prev.filter((p) => p.id !== savedProject.id && p.id !== project.id),
+          ]);
           if (Array.isArray(data.activities)) {
             setActivities(data.activities);
           }
@@ -687,14 +712,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           data?.error ||
           (res.status === 401
             ? 'Your login session expired. Please sign in again to save your startup analysis.'
-            : 'Please verify your Supabase session and database tables.');
+            : 'Please run supabase_migration.sql in your Supabase SQL Editor and retry.');
 
         pushToast({
           type: 'error',
           title: 'Could not save startup project',
           description: errorMsg,
         });
-        return { ok: false, error: errorMsg, code: data?.code };
+        return { ok: false, error: errorMsg, code: data?.code, project: normalized };
       } catch {
         const errorMsg = 'Unable to reach server to save your startup analysis.';
         pushToast({
@@ -702,7 +727,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           title: 'Network Error',
           description: errorMsg,
         });
-        return { ok: false, error: errorMsg };
+        return { ok: false, error: errorMsg, project: normalized };
       }
     },
     [isDemoMode, persistDemoLocal, pushToast]
@@ -718,7 +743,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const nextAct = activity
               ? [
                   {
-                    id: `act-${Date.now()}`,
+                    id: generateUuid(),
                     type: activity.type,
                     projectName: stamped.input.startupName,
                     description: activity.description,
@@ -735,6 +760,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return true;
       }
 
+      if (!isValidUuid(project.id)) {
+        const upgraded = normalizeProjectClient({
+          ...project,
+          id: ensureUuid(project.id),
+          updatedAt: new Date().toISOString(),
+        });
+        const migrated = await saveNewProject(upgraded);
+        if (migrated.ok && migrated.project) {
+          setProjects((prev) =>
+            prev
+              .filter((p) => p.id !== project.id && p.id !== migrated.project!.id)
+              .concat(migrated.project!)
+          );
+          setActiveProjectId(migrated.project.id);
+          return true;
+        }
+        return false;
+      }
+
       try {
         const res = await apiFetch(`/api/projects/${project.id}`, {
           method: 'PATCH',
@@ -744,6 +788,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (res.ok && data?.project) {
           const savedProject = normalizeProjectClient(data.project);
           setProjects((prev) => prev.map((p) => (p.id === project.id ? savedProject : p)));
+          if (savedProject.id !== project.id) {
+            setActiveProjectId((prev) => (prev === project.id ? savedProject.id : prev));
+          }
           if (Array.isArray(data.activities)) setActivities(data.activities);
           return true;
         }
@@ -754,7 +801,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       }
     },
-    [isDemoMode, persistDemoLocal, pushToast]
+    [isDemoMode, persistDemoLocal, pushToast, saveNewProject]
   );
 
   const deleteProject = useCallback(
@@ -812,6 +859,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         clearRecoveryMode,
         projects,
         projectsLoading,
+        projectsError,
+        refreshProjects,
         activities,
         activeProjectId,
         setActiveProjectId,

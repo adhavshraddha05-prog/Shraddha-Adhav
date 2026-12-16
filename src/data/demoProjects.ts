@@ -71,7 +71,7 @@ export async function createInitialDemoWorkspace(): Promise<{
     const updatedDate = new Date(now - (3 - i) * 86400000).toISOString();
 
     projects.push({
-      id: `demo-proj-${i + 1}`,
+      id: `00000000-0000-4000-8000-00000000000${i + 1}`,
       userId: 'demo-founder',
       input,
       analysis,

@@ -32,6 +32,7 @@ import { calculateFinancialSummary, deriveDefaultFinancialParams } from '../ml/f
 import { runStartupMlAnalysis } from '../ml/startupMlEngine.ts';
 import type { StartupIdeaInput, StartupProject } from '../types/startup.ts';
 import { exportFullReportToPdf } from '../utils/deckExporter.ts';
+import { ensureUuid, generateUuid } from '../utils/uuid.ts';
 
 const EMPTY_INPUT: StartupIdeaInput = {
   startupName: '',
@@ -218,7 +219,7 @@ export const IdeaAnalyzerView: React.FC = () => {
       const now = new Date().toISOString();
 
       const newProject: StartupProject = {
-        id: `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: generateUuid(),
         userId: user?.id || 'demo-founder',
         input: sanitizedInput,
         analysis,
@@ -257,7 +258,7 @@ export const IdeaAnalyzerView: React.FC = () => {
       } else {
         // Keep the computed ML report visible so nothing shows undefined/blank,
         // while clearly warning that cloud persistence failed and letting the user retry.
-        setUnsavedProject(newProject);
+        setUnsavedProject(saveRes.project ?? newProject);
         setSaveError(
           saveRes.error ||
             'Cloud save failed. Your ML analysis is shown below, but this project is not yet saved to your account.'
@@ -274,24 +275,40 @@ export const IdeaAnalyzerView: React.FC = () => {
     }
   };
 
-  const handleRetrySave = async () => {
-    if (!unsavedProject) return;
+  const handleRetrySave = async (): Promise<boolean> => {
+    if (!unsavedProject) return true;
+    const normalizedDraft: StartupProject = {
+      ...unsavedProject,
+      id: ensureUuid(unsavedProject.id),
+    };
+    setUnsavedProject(normalizedDraft);
     setRetryingSave(true);
     try {
-      const saveRes = await saveNewProject(unsavedProject);
+      const saveRes = await saveNewProject(normalizedDraft);
       if (saveRes.ok) {
         setUnsavedProject(null);
         setSaveError(null);
         pushToast({
           type: 'success',
-          title: `${unsavedProject.input.startupName} saved to your account`,
+          title: `${normalizedDraft.input.startupName} saved to your account`,
         });
+        return true;
       } else {
+        setUnsavedProject(saveRes.project ?? normalizedDraft);
         setSaveError(saveRes.error || 'Still unable to save project to cloud database.');
+        return false;
       }
     } finally {
       setRetryingSave(false);
     }
+  };
+
+  const handleOpenToolRoute = async (targetRoute: 'financial' | 'interview' | 'pitchdeck') => {
+    if (unsavedProject) {
+      const saved = await handleRetrySave();
+      if (!saved) return;
+    }
+    setRoute(targetRoute);
   };
 
   const handleToggleChecklist = async (taskId: string) => {
@@ -787,24 +804,27 @@ export const IdeaAnalyzerView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setRoute('financial')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-slate-300 dark:border-slate-700 hover:border-indigo-400 transition-colors"
+                onClick={() => handleOpenToolRoute('financial')}
+                disabled={retryingSave}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-slate-300 dark:border-slate-700 hover:border-indigo-400 transition-colors disabled:opacity-60"
               >
                 <Calculator className="w-3.5 h-3.5" />
                 <span>Financial Lab</span>
               </button>
               <button
                 type="button"
-                onClick={() => setRoute('interview')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-slate-300 dark:border-slate-700 hover:border-indigo-400 transition-colors"
+                onClick={() => handleOpenToolRoute('interview')}
+                disabled={retryingSave}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-slate-300 dark:border-slate-700 hover:border-indigo-400 transition-colors disabled:opacity-60"
               >
                 <Mic className="w-3.5 h-3.5" />
                 <span>VC Interview</span>
               </button>
               <button
                 type="button"
-                onClick={() => setRoute('pitchdeck')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white transition-colors"
+                onClick={() => handleOpenToolRoute('pitchdeck')}
+                disabled={retryingSave}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white transition-colors disabled:opacity-60"
               >
                 <Presentation className="w-3.5 h-3.5" />
                 <span>Pitch Deck</span>

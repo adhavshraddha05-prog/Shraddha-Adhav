@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { GoogleGenAI } from '@google/genai';
 import { createClient, type SupabaseClient, type User as SupabaseUser } from '@supabase/supabase-js';
+import { ensureUuid, isValidUuid } from '../utils/uuid.ts';
 
 const isVercel = Boolean(process.env.VERCEL);
 const DATA_DIR = path.resolve(process.cwd(), '.data');
@@ -364,7 +365,62 @@ function extractBearerToken(req: Request): string | null {
 function isMissingSchemaError(err: any): boolean {
   const code = String(err?.code || '');
   const msg = String(err?.message || '');
-  return code === '42P01' || code === 'PGRST205' || msg.includes('Could not find the table');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    msg.includes('Could not find the table') ||
+    msg.includes('Could not find the') ||
+    msg.includes('schema cache') ||
+    (msg.includes('column') && msg.includes('does not exist'))
+  );
+}
+
+function formatSupabaseDbError(err: any): { status: number; code: string; error: string } {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || 'Unknown database error');
+
+  if (isMissingSchemaError(err)) {
+    return {
+      status: 503,
+      code: 'SCHEMA_MISSING',
+      error: `Database schema update required (${msg}). Run supabase_migration.sql in your Supabase SQL Editor and retry.`,
+    };
+  }
+  if (code === '22P02') {
+    return {
+      status: 400,
+      code: 'INVALID_ID_FORMAT',
+      error: `Invalid UUID or column datatype (${msg}). Run supabase_migration.sql and retry.`,
+    };
+  }
+  if (code === '42501' || msg.toLowerCase().includes('row-level security')) {
+    return {
+      status: 403,
+      code: 'RLS_DENIED',
+      error: `Row Level Security blocked this operation (${msg}). Ensure you are signed in with your account and run supabase_migration.sql.`,
+    };
+  }
+  if (code === '23502') {
+    return {
+      status: 400,
+      code: 'NOT_NULL_VIOLATION',
+      error: `Missing required database column value (${msg}). Run supabase_migration.sql to add defaults.`,
+    };
+  }
+  if (code === '23503') {
+    return {
+      status: 400,
+      code: 'FOREIGN_KEY_VIOLATION',
+      error: `Database relationship constraint failed (${msg}). Please sign out and sign back in.`,
+    };
+  }
+  return {
+    status: 400,
+    code: code || 'DB_ERROR',
+    error: `Supabase database error${code ? ` (${code})` : ''}: ${msg}`,
+  };
 }
 
 interface AuthedRequest extends Request {
@@ -1041,23 +1097,101 @@ export function createApiApp() {
   // -------------------------------------------------------------------------
   // Startup Projects & Activity Routes (Protected + RLS Enforced on Supabase)
   // -------------------------------------------------------------------------
-  function normalizeStoredProject(raw: any, rowMeta?: { id?: string; user_id?: string; startup_name?: string; predicted_category?: string; status?: string; created_at?: string; updated_at?: string }) {
-    const parsed = typeof raw === 'string' ? (() => { try { return JSON.parse(raw); } catch { return {}; } })() : (raw || {});
+  interface ProjectRowMeta {
+    id?: string;
+    user_id?: string;
+    startup_name?: string;
+    description?: string;
+    category?: string;
+    predicted_category?: string;
+    readiness_score?: number | string;
+    feasibility_score?: number | string;
+    market_potential_score?: number | string;
+    financial_viability_score?: number | string;
+    status?: string;
+    analysis_report?: any;
+    financial_report?: any;
+    pitch_deck?: any;
+    interview_history?: any;
+    created_at?: string;
+    updated_at?: string;
+  }
+
+  function normalizeStoredProject(raw: any, rowMeta?: ProjectRowMeta) {
+    const parsed =
+      typeof raw === 'string'
+        ? (() => {
+            try {
+              return JSON.parse(raw);
+            } catch {
+              return {};
+            }
+          })()
+        : raw || {};
     const input = parsed.input && typeof parsed.input === 'object' ? parsed.input : {};
-    const analysis = parsed.analysis && typeof parsed.analysis === 'object' ? parsed.analysis : {};
-    const swot = analysis.swot && typeof analysis.swot === 'object' ? analysis.swot : {};
+    const rowAnalysis =
+      rowMeta?.analysis_report && typeof rowMeta.analysis_report === 'object' ? rowMeta.analysis_report : {};
+    const analysisRaw =
+      parsed.analysis && typeof parsed.analysis === 'object' && Object.keys(parsed.analysis).length > 0
+        ? parsed.analysis
+        : rowAnalysis;
+    const swot = analysisRaw.swot && typeof analysisRaw.swot === 'object' ? analysisRaw.swot : {};
+
+    const rowFinancial =
+      rowMeta?.financial_report && typeof rowMeta.financial_report === 'object' ? rowMeta.financial_report : {};
+    const financialParams =
+      parsed.financialParams && typeof parsed.financialParams === 'object' && Object.keys(parsed.financialParams).length > 0
+        ? parsed.financialParams
+        : rowFinancial.params && typeof rowFinancial.params === 'object'
+          ? rowFinancial.params
+          : undefined;
+    const financialSummary =
+      parsed.financialSummary && typeof parsed.financialSummary === 'object' && Object.keys(parsed.financialSummary).length > 0
+        ? parsed.financialSummary
+        : rowFinancial.summary && typeof rowFinancial.summary === 'object'
+          ? rowFinancial.summary
+          : undefined;
+
+    const pitchDeck =
+      Array.isArray(parsed.pitchDeck) && parsed.pitchDeck.length > 0
+        ? parsed.pitchDeck
+        : Array.isArray(rowMeta?.pitch_deck)
+          ? rowMeta.pitch_deck
+          : [];
+    const interviewHistory =
+      Array.isArray(parsed.interviewHistory) && parsed.interviewHistory.length > 0
+        ? parsed.interviewHistory
+        : Array.isArray(rowMeta?.interview_history)
+          ? rowMeta.interview_history
+          : [];
+
+    const fallbackCategory = String(
+      analysisRaw.predictedCategory ||
+        rowMeta?.predicted_category ||
+        input.industry ||
+        rowMeta?.category ||
+        'B2B SaaS & AI'
+    );
+
+    const pickNum = (primary: unknown, fallback: unknown): number => {
+      const n1 = Number(primary);
+      if (primary !== undefined && primary !== null && Number.isFinite(n1)) return n1;
+      const n2 = Number(fallback);
+      if (fallback !== undefined && fallback !== null && Number.isFinite(n2)) return n2;
+      return 0;
+    };
 
     return {
       ...parsed,
-      id: String(parsed.id || rowMeta?.id || ''),
-      userId: String(parsed.userId || rowMeta?.user_id || ''),
+      id: String(rowMeta?.id || parsed.id || ''),
+      userId: String(rowMeta?.user_id || parsed.userId || ''),
       input: {
         startupName: String(input.startupName || rowMeta?.startup_name || 'Untitled Startup'),
-        description: String(input.description || ''),
+        description: String(input.description || rowMeta?.description || ''),
         problemStatement: String(input.problemStatement || ''),
         proposedSolution: String(input.proposedSolution || ''),
         targetAudience: String(input.targetAudience || ''),
-        industry: String(input.industry || rowMeta?.predicted_category || 'B2B SaaS & AI'),
+        industry: String(input.industry || rowMeta?.category || fallbackCategory),
         location: String(input.location || ''),
         estimatedInvestment: Number(input.estimatedInvestment) || 50000,
         revenueModel: String(input.revenueModel || 'B2B SaaS Subscription'),
@@ -1067,40 +1201,74 @@ export function createApiApp() {
         customerValidation: String(input.customerValidation || ''),
       },
       analysis: {
-        ...analysis,
-        summary: String(analysis.summary || ''),
-        predictedCategory: String(analysis.predictedCategory || rowMeta?.predicted_category || input.industry || 'B2B SaaS & AI'),
-        categoryConfidence: Number.isFinite(Number(analysis.categoryConfidence)) ? Number(analysis.categoryConfidence) : 0,
-        categoryDistribution: Array.isArray(analysis.categoryDistribution) ? analysis.categoryDistribution : [],
-        marketPotentialScore: Number.isFinite(Number(analysis.marketPotentialScore)) ? Number(analysis.marketPotentialScore) : 0,
-        feasibilityScore: Number.isFinite(Number(analysis.feasibilityScore)) ? Number(analysis.feasibilityScore) : 0,
-        financialViabilityScore: Number.isFinite(Number(analysis.financialViabilityScore)) ? Number(analysis.financialViabilityScore) : 0,
-        investorReadinessScore: Number.isFinite(Number(analysis.investorReadinessScore)) ? Number(analysis.investorReadinessScore) : 0,
-        riskLevel: analysis.riskLevel || 'Moderate',
-        verdict: String(analysis.verdict || ''),
-        mlFeatureVector: Array.isArray(analysis.mlFeatureVector) ? analysis.mlFeatureVector : [],
-        dimensionScores: Array.isArray(analysis.dimensionScores) ? analysis.dimensionScores : [],
-        similarStartups: Array.isArray(analysis.similarStartups) ? analysis.similarStartups : [],
-        competitors: Array.isArray(analysis.competitors) ? analysis.competitors : [],
+        ...analysisRaw,
+        summary: String(analysisRaw.summary || input.description || rowMeta?.description || ''),
+        predictedCategory: fallbackCategory,
+        categoryConfidence: pickNum(analysisRaw.categoryConfidence, 0),
+        categoryDistribution: Array.isArray(analysisRaw.categoryDistribution) ? analysisRaw.categoryDistribution : [],
+        marketPotentialScore: pickNum(analysisRaw.marketPotentialScore, rowMeta?.market_potential_score),
+        feasibilityScore: pickNum(analysisRaw.feasibilityScore, rowMeta?.feasibility_score),
+        financialViabilityScore: pickNum(analysisRaw.financialViabilityScore, rowMeta?.financial_viability_score),
+        investorReadinessScore: pickNum(analysisRaw.investorReadinessScore, rowMeta?.readiness_score),
+        riskLevel: analysisRaw.riskLevel || 'Moderate',
+        verdict: String(analysisRaw.verdict || ''),
+        mlFeatureVector: Array.isArray(analysisRaw.mlFeatureVector) ? analysisRaw.mlFeatureVector : [],
+        dimensionScores: Array.isArray(analysisRaw.dimensionScores) ? analysisRaw.dimensionScores : [],
+        similarStartups: Array.isArray(analysisRaw.similarStartups) ? analysisRaw.similarStartups : [],
+        competitors: Array.isArray(analysisRaw.competitors) ? analysisRaw.competitors : [],
         swot: {
           strengths: Array.isArray(swot.strengths) ? swot.strengths : [],
           weaknesses: Array.isArray(swot.weaknesses) ? swot.weaknesses : [],
           opportunities: Array.isArray(swot.opportunities) ? swot.opportunities : [],
           threats: Array.isArray(swot.threats) ? swot.threats : [],
         },
-        recommendations: Array.isArray(analysis.recommendations) ? analysis.recommendations : [],
-        roadmap: Array.isArray(analysis.roadmap) ? analysis.roadmap : [],
+        recommendations: Array.isArray(analysisRaw.recommendations) ? analysisRaw.recommendations : [],
+        roadmap: Array.isArray(analysisRaw.roadmap) ? analysisRaw.roadmap : [],
       },
+      ...(financialParams ? { financialParams } : {}),
+      ...(financialSummary ? { financialSummary } : {}),
       checklist: Array.isArray(parsed.checklist) ? parsed.checklist : [],
       scoreHistory: Array.isArray(parsed.scoreHistory) ? parsed.scoreHistory : [],
-      pitchDeck: Array.isArray(parsed.pitchDeck) ? parsed.pitchDeck : [],
+      pitchDeck,
       generatedPitchDecksCount: Number(parsed.generatedPitchDecksCount) || 0,
-      interviewHistory: Array.isArray(parsed.interviewHistory) ? parsed.interviewHistory : [],
+      interviewHistory,
       status: parsed.status || rowMeta?.status || 'Active',
       createdAt: String(parsed.createdAt || rowMeta?.created_at || new Date().toISOString()),
       updatedAt: String(rowMeta?.updated_at || parsed.updatedAt || new Date().toISOString()),
     };
   }
+
+  function buildSupabaseProjectRow(saved: any, uid: string, now: string, includeCreatedAt: boolean) {
+    const row: Record<string, any> = {
+      user_id: uid,
+      startup_name: saved.input.startupName,
+      description: saved.input.description || '',
+      category: saved.input.industry || saved.analysis.predictedCategory,
+      predicted_category: saved.analysis.predictedCategory,
+      readiness_score: saved.analysis.investorReadinessScore,
+      feasibility_score: saved.analysis.feasibilityScore,
+      market_potential_score: saved.analysis.marketPotentialScore,
+      financial_viability_score: saved.analysis.financialViabilityScore,
+      status: saved.status || 'Active',
+      analysis_report: saved.analysis,
+      financial_report: {
+        params: saved.financialParams || {},
+        summary: saved.financialSummary || {},
+      },
+      pitch_deck: saved.pitchDeck || [],
+      interview_history: saved.interviewHistory || [],
+      payload: saved,
+      updated_at: now,
+    };
+    if (includeCreatedAt) {
+      row.id = saved.id;
+      row.created_at = saved.createdAt || now;
+    }
+    return row;
+  }
+
+  const PROJECT_SELECT_COLUMNS =
+    'id, user_id, startup_name, description, category, predicted_category, readiness_score, feasibility_score, market_potential_score, financial_viability_score, status, analysis_report, financial_report, pitch_deck, interview_history, payload, created_at, updated_at';
 
   app.get('/api/projects', requireSession, async (req: AuthedRequest, res) => {
     if (req.supabaseUser && req.supabaseClient) {
@@ -1108,7 +1276,7 @@ export function createApiApp() {
       const [projRes, actRes] = await Promise.all([
         req.supabaseClient
           .from('startup_projects')
-          .select('id, user_id, startup_name, predicted_category, status, payload, created_at, updated_at')
+          .select(PROJECT_SELECT_COLUMNS)
           .eq('user_id', uid)
           .order('updated_at', { ascending: false }),
         req.supabaseClient
@@ -1120,25 +1288,25 @@ export function createApiApp() {
       ]);
 
       if (projRes.error) {
-        if (isMissingSchemaError(projRes.error)) {
-          res.status(503).json({
-            error: 'Supabase tables not initialized. Run supabase/schema.sql in your Supabase SQL Editor.',
-            code: 'SCHEMA_MISSING',
-          });
-          return;
-        }
-        res.status(500).json({ error: projRes.error.message });
+        const formatted = formatSupabaseDbError(projRes.error);
+        res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
         return;
       }
 
+      if (actRes.error) {
+        console.warn('Supabase activity_logs select warning:', actRes.error.message);
+      }
+
       const projects = (projRes.data || []).map((row: any) => normalizeStoredProject(row.payload, row));
-      const activities = (actRes.data || []).map((row: any) => ({
-        id: row.id,
-        type: row.type,
-        projectName: row.project_name,
-        description: row.description,
-        timestamp: row.created_at,
-      }));
+      const activities = !actRes.error
+        ? (actRes.data || []).map((row: any) => ({
+            id: row.id,
+            type: row.type,
+            projectName: row.project_name,
+            description: row.description,
+            timestamp: row.created_at,
+          }))
+        : [];
       res.json({ projects, activities });
       return;
     }
@@ -1157,7 +1325,6 @@ export function createApiApp() {
     const project = req.body?.project;
     if (
       !project ||
-      !project.id ||
       !String(project.input?.startupName || '').trim() ||
       !String(project.analysis?.predictedCategory || '').trim()
     ) {
@@ -1168,43 +1335,58 @@ export function createApiApp() {
     if (req.supabaseUser && req.supabaseClient) {
       const uid = req.supabaseUser.id;
       const now = new Date().toISOString();
-      const saved = normalizeStoredProject({ ...project, userId: uid, updatedAt: now });
+      const createdAt = String(project.createdAt || now);
+      let canonicalId = isValidUuid(project.id) ? project.id.trim().toLowerCase() : '';
 
-      const { error: insertErr } = await req.supabaseClient.from('startup_projects').upsert(
-        {
-          id: saved.id,
-          user_id: uid,
-          startup_name: saved.input.startupName,
-          predicted_category: saved.analysis.predictedCategory,
-          status: saved.status || 'Active',
-          payload: saved,
-          created_at: saved.createdAt || now,
-          updated_at: now,
-        },
-        { onConflict: 'id' }
-      );
+      if (!canonicalId) {
+        const dupRes = await req.supabaseClient
+          .from('startup_projects')
+          .select('id')
+          .eq('user_id', uid)
+          .eq('startup_name', String(project.input.startupName).trim())
+          .eq('created_at', createdAt)
+          .maybeSingle();
+        if (!dupRes.error && dupRes.data?.id && isValidUuid(dupRes.data.id)) {
+          canonicalId = dupRes.data.id.trim().toLowerCase();
+        } else {
+          canonicalId = ensureUuid(project.id);
+        }
+      }
+
+      const saved = normalizeStoredProject({
+        ...project,
+        id: canonicalId,
+        userId: uid,
+        createdAt,
+        updatedAt: now,
+      });
+
+      const { data: upsertedRow, error: insertErr } = await req.supabaseClient
+        .from('startup_projects')
+        .upsert(buildSupabaseProjectRow(saved, uid, now, true), { onConflict: 'id' })
+        .select(PROJECT_SELECT_COLUMNS)
+        .maybeSingle();
 
       if (insertErr) {
-        if (isMissingSchemaError(insertErr)) {
-          res.status(503).json({
-            error: 'Supabase tables not initialized. Run supabase/schema.sql in your Supabase SQL Editor.',
-            code: 'SCHEMA_MISSING',
-          });
-          return;
-        }
-        res.status(400).json({ error: insertErr.message });
+        const formatted = formatSupabaseDbError(insertErr);
+        res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
         return;
       }
 
-      const actEntry = {
-        id: `act_${crypto.randomUUID()}`,
+      const persistedProject = upsertedRow ? normalizeStoredProject(upsertedRow.payload, upsertedRow) : saved;
+
+      const { error: actInsertErr } = await req.supabaseClient.from('activity_logs').insert({
+        id: crypto.randomUUID(),
         user_id: uid,
+        project_id: canonicalId,
         type: 'analysis',
-        project_name: saved.input.startupName,
-        description: `Analyzed concept in ${saved.analysis.predictedCategory} (${saved.analysis.investorReadinessScore}/100 readiness)`,
+        project_name: persistedProject.input.startupName,
+        description: `Analyzed concept in ${persistedProject.analysis.predictedCategory} (${persistedProject.analysis.investorReadinessScore}/100 readiness)`,
         created_at: now,
-      };
-      await req.supabaseClient.from('activity_logs').insert(actEntry);
+      });
+      if (actInsertErr) {
+        console.warn('Supabase activity_logs insert warning:', actInsertErr.message);
+      }
 
       const actRes = await req.supabaseClient
         .from('activity_logs')
@@ -1213,26 +1395,28 @@ export function createApiApp() {
         .order('created_at', { ascending: false })
         .limit(30);
 
-      const activities = (actRes.data || []).map((row: any) => ({
-        id: row.id,
-        type: row.type,
-        projectName: row.project_name,
-        description: row.description,
-        timestamp: row.created_at,
-      }));
+      const activities = !actRes.error
+        ? (actRes.data || []).map((row: any) => ({
+            id: row.id,
+            type: row.type,
+            projectName: row.project_name,
+            description: row.description,
+            timestamp: row.created_at,
+          }))
+        : [];
 
-      res.status(201).json({ project: saved, activities });
+      res.status(201).json({ project: persistedProject, activities });
       return;
     }
 
     const store = ensureStore();
     const uid = req.authUser!.id;
-    const saved = normalizeStoredProject({ ...project, userId: uid });
+    const saved = normalizeStoredProject({ ...project, id: ensureUuid(project.id), userId: uid });
     store.projects = [saved, ...store.projects.filter((p) => p.id !== saved.id)];
 
     const list = store.activities[uid] || [];
     list.unshift({
-      id: `act_${crypto.randomUUID()}`,
+      id: crypto.randomUUID(),
       type: 'analysis',
       projectName: saved.input.startupName,
       description: `Analyzed concept in ${saved.analysis.predictedCategory} (${saved.analysis.investorReadinessScore}/100 readiness)`,
@@ -1245,27 +1429,29 @@ export function createApiApp() {
   });
 
   app.patch('/api/projects/:id', verifyMutationCsrf, requireSession, async (req: AuthedRequest, res) => {
-    const id = String(req.params.id || '');
+    const id = String(req.params.id || '').trim();
     const { project, activity } = req.body ?? {};
 
     if (req.supabaseUser && req.supabaseClient) {
+      if (!isValidUuid(id)) {
+        res.status(400).json({
+          error: 'Invalid project UUID. Please re-save this project using Retry Save to Cloud.',
+          code: 'INVALID_ID_FORMAT',
+        });
+        return;
+      }
+
       const uid = req.supabaseUser.id;
       const existingRes = await req.supabaseClient
         .from('startup_projects')
-        .select('payload')
+        .select(PROJECT_SELECT_COLUMNS)
         .eq('id', id)
         .eq('user_id', uid)
         .maybeSingle();
 
       if (existingRes.error) {
-        if (isMissingSchemaError(existingRes.error)) {
-          res.status(503).json({
-            error: 'Supabase tables not initialized. Run supabase/schema.sql in your Supabase SQL Editor.',
-            code: 'SCHEMA_MISSING',
-          });
-          return;
-        }
-        res.status(500).json({ error: existingRes.error.message });
+        const formatted = formatSupabaseDbError(existingRes.error);
+        res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
         return;
       }
       if (!existingRes.data) {
@@ -1273,41 +1459,46 @@ export function createApiApp() {
         return;
       }
 
+      const existingNormalized = normalizeStoredProject(existingRes.data.payload, existingRes.data);
       const now = new Date().toISOString();
       const updated = normalizeStoredProject({
-        ...(existingRes.data.payload || {}),
+        ...existingNormalized,
         ...(project || {}),
         id,
         userId: uid,
+        createdAt: existingNormalized.createdAt || now,
         updatedAt: now,
       });
 
-      const { error: updErr } = await req.supabaseClient
+      const { data: updatedRow, error: updErr } = await req.supabaseClient
         .from('startup_projects')
-        .update({
-          startup_name: updated.input.startupName,
-          predicted_category: updated.analysis.predictedCategory,
-          status: updated.status || 'Active',
-          payload: updated,
-          updated_at: now,
-        })
+        .update(buildSupabaseProjectRow(updated, uid, now, false))
         .eq('id', id)
-        .eq('user_id', uid);
+        .eq('user_id', uid)
+        .select(PROJECT_SELECT_COLUMNS)
+        .maybeSingle();
 
       if (updErr) {
-        res.status(400).json({ error: updErr.message });
+        const formatted = formatSupabaseDbError(updErr);
+        res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
         return;
       }
 
+      const persistedProject = updatedRow ? normalizeStoredProject(updatedRow.payload, updatedRow) : updated;
+
       if (activity && activity.description) {
-        await req.supabaseClient.from('activity_logs').insert({
-          id: `act_${crypto.randomUUID()}`,
+        const { error: actErr } = await req.supabaseClient.from('activity_logs').insert({
+          id: crypto.randomUUID(),
           user_id: uid,
+          project_id: id,
           type: activity.type || 'milestone',
-          project_name: updated.input?.startupName || 'Startup',
+          project_name: persistedProject.input?.startupName || 'Startup',
           description: String(activity.description).slice(0, 180),
           created_at: now,
         });
+        if (actErr) {
+          console.warn('Supabase activity_logs update warning:', actErr.message);
+        }
       }
 
       const actRes = await req.supabaseClient
@@ -1317,15 +1508,17 @@ export function createApiApp() {
         .order('created_at', { ascending: false })
         .limit(30);
 
-      const activities = (actRes.data || []).map((row: any) => ({
-        id: row.id,
-        type: row.type,
-        projectName: row.project_name,
-        description: row.description,
-        timestamp: row.created_at,
-      }));
+      const activities = !actRes.error
+        ? (actRes.data || []).map((row: any) => ({
+            id: row.id,
+            type: row.type,
+            projectName: row.project_name,
+            description: row.description,
+            timestamp: row.created_at,
+          }))
+        : [];
 
-      res.json({ project: updated, activities });
+      res.json({ project: persistedProject, activities });
       return;
     }
 
@@ -1336,19 +1529,19 @@ export function createApiApp() {
       res.status(404).json({ error: 'Project not found.' });
       return;
     }
-    const updated = {
+    const updated = normalizeStoredProject({
       ...store.projects[idx],
-      ...project,
+      ...(project || {}),
       id,
       userId: uid,
       updatedAt: new Date().toISOString(),
-    };
+    });
     store.projects[idx] = updated;
 
     if (activity && activity.description) {
       const list = store.activities[uid] || [];
       list.unshift({
-        id: `act_${crypto.randomUUID()}`,
+        id: crypto.randomUUID(),
         type: activity.type || 'milestone',
         projectName: updated.input?.startupName || 'Startup',
         description: String(activity.description).slice(0, 180),
@@ -1362,18 +1555,28 @@ export function createApiApp() {
   });
 
   app.delete('/api/projects/:id', verifyMutationCsrf, requireSession, async (req: AuthedRequest, res) => {
-    const id = String(req.params.id || '');
+    const id = String(req.params.id || '').trim();
 
     if (req.supabaseUser && req.supabaseClient) {
+      if (!isValidUuid(id)) {
+        res.status(400).json({ error: 'Invalid project UUID.', code: 'INVALID_ID_FORMAT' });
+        return;
+      }
       const uid = req.supabaseUser.id;
-      const { error } = await req.supabaseClient
+      const { data: deletedRows, error } = await req.supabaseClient
         .from('startup_projects')
         .delete()
         .eq('id', id)
-        .eq('user_id', uid);
+        .eq('user_id', uid)
+        .select('id');
 
       if (error) {
-        res.status(400).json({ error: error.message });
+        const formatted = formatSupabaseDbError(error);
+        res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+        return;
+      }
+      if (!deletedRows || deletedRows.length === 0) {
+        res.status(404).json({ error: 'Project not found.' });
         return;
       }
       res.json({ ok: true });

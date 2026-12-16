@@ -1,9 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { ExternalLink, Search, Trash2 } from 'lucide-react';
+import { AlertTriangle, ExternalLink, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
 
 export const ProjectsHistoryView: React.FC = () => {
-  const { projects, projectsLoading, setActiveProjectId, setRoute, deleteProject } = useApp();
+  const { projects, projectsLoading, projectsError, refreshProjects, setActiveProjectId, setRoute, deleteProject } = useApp();
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
 
@@ -38,14 +38,45 @@ export const ProjectsHistoryView: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setRoute('analyzer')}
-          className="px-4 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white"
-        >
-          Analyze New Startup
-        </button>
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => refreshProjects()}
+            disabled={projectsLoading}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border border-slate-300 dark:border-slate-700 hover:border-indigo-400 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${projectsLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setRoute('analyzer')}
+            className="px-4 py-2 text-xs font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white"
+          >
+            Analyze New Startup
+          </button>
+        </div>
       </div>
+
+      {projectsError && (
+        <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3 text-xs text-rose-800 dark:text-rose-200 max-w-3xl">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+            <div>
+              <div className="font-semibold">Failed to Load Saved Projects from Supabase</div>
+              <p className="mt-0.5 opacity-90">{projectsError}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => refreshProjects()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-rose-600 hover:bg-rose-500 text-white"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry Load</span>
+          </button>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
