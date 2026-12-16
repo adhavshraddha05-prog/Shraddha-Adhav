@@ -1,0 +1,10 @@
+{
+  "name": "PitchPilot AI",
+  "description": "Intelligent Startup Validation, Financial Feasibility and Investor Readiness Platform Using Machine Learning",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
