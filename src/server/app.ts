@@ -35,10 +35,75 @@ interface StoreData {
   activities: Record<string, any[]>;
 }
 
+function cleanEnvValue(raw: string | undefined, keyName?: string): string {
+  if (!raw) return '';
+  let val = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (val.startsWith('export ')) {
+    val = val.slice('export '.length).trim();
+  }
+  if (keyName) {
+    const eqMatch = val.match(new RegExp(`^${keyName}\\s*=\\s*(.+)$`));
+    if (eqMatch) {
+      val = eqMatch[1].trim();
+    }
+  }
+  val = val.replace(/^["'`<]+|["'`>,;]+$/g, '').trim();
+  if (
+    !val ||
+    val === 'undefined' ||
+    val === 'null' ||
+    val.startsWith('MY_') ||
+    val.startsWith('YOUR_') ||
+    val.includes('YOUR_PROJECT_ID') ||
+    val.includes('YOUR_SUPABASE_ANON_KEY')
+  ) {
+    return '';
+  }
+  return val;
+}
+
+function normalizeSupabaseUrl(raw: string | undefined, keyName?: string): string {
+  let val = cleanEnvValue(raw, keyName).replace(/\s+/g, '');
+  if (!val) return '';
+  val = val.replace(/^https?:\/(?!\/)/i, (m) => `${m}/`);
+  const embeddedUrl = val.match(/https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^\s"'`<>]*)?/i);
+  if (embeddedUrl && !/^https?:\/\//i.test(val)) {
+    val = embeddedUrl[0];
+  }
+  if (/^[a-z0-9]{15,30}$/i.test(val)) {
+    val = `https://${val}.supabase.co`;
+  } else if (!/^https?:\/\//i.test(val) && val.includes('.')) {
+    val = `https://${val}`;
+  }
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const dashMatch = parsed.pathname.match(/^\/dashboard\/project\/([a-z0-9]{15,30})/i);
+    if (parsed.hostname === 'supabase.com' && dashMatch) {
+      return `https://${dashMatch[1]}.supabase.co`;
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function normalizeSupabaseKey(raw: string | undefined, keyName?: string): string {
+  const val = cleanEnvValue(raw, keyName);
+  // Accepts both Supabase sb_publishable_* keys and legacy JWT anon keys (do not require JWT format)
+  if (!val || val.length < 10) return '';
+  return val;
+}
+
 function getSupabaseConfig(): { url: string; anonKey: string } | null {
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
-  if (!url || !anonKey || !url.startsWith('http') || anonKey.length < 15) {
+  const url =
+    normalizeSupabaseUrl(process.env.VITE_SUPABASE_URL, 'VITE_SUPABASE_URL') ||
+    normalizeSupabaseUrl(process.env.SUPABASE_URL, 'SUPABASE_URL');
+  const anonKey =
+    normalizeSupabaseKey(process.env.VITE_SUPABASE_ANON_KEY, 'VITE_SUPABASE_ANON_KEY') ||
+    normalizeSupabaseKey(process.env.SUPABASE_ANON_KEY, 'SUPABASE_ANON_KEY');
+
+  if (!url || !anonKey) {
     return null;
   }
   return { url, anonKey };
@@ -48,7 +113,7 @@ function createAnonSupabase(): SupabaseClient | null {
   const cfg = getSupabaseConfig();
   if (!cfg) return null;
   return createClient(cfg.url, cfg.anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
 }
 
@@ -56,7 +121,7 @@ function createAuthedSupabase(accessToken: string): SupabaseClient | null {
   const cfg = getSupabaseConfig();
   if (!cfg) return null;
   return createClient(cfg.url, cfg.anonKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     global: {
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -65,10 +130,57 @@ function createAuthedSupabase(accessToken: string): SupabaseClient | null {
   });
 }
 
+async function supabaseUpdateAuthedUser(
+  accessToken: string,
+  payload: { password?: string; data?: Record<string, string> }
+): Promise<{ user: SupabaseUser | null; error: string | null }> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return { user: null, error: 'Supabase authentication is not configured.' };
+  try {
+    const resp = await fetch(`${cfg.url}/auth/v1/user`, {
+      method: 'PUT',
+      headers: {
+        apikey: cfg.anonKey,
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return {
+        user: null,
+        error: String(body?.msg || body?.error_description || body?.message || 'Failed to update user account.'),
+      };
+    }
+    return { user: body as SupabaseUser, error: null };
+  } catch {
+    return { user: null, error: 'Unable to reach Supabase authentication service.' };
+  }
+}
+
+async function supabaseSignOutAuthedUser(accessToken: string): Promise<void> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return;
+  await fetch(`${cfg.url}/auth/v1/logout`, {
+    method: 'POST',
+    headers: {
+      apikey: cfg.anonKey,
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+  }).catch(() => null);
+}
+
 function resolveAppUrl(req: Request): string {
-  const envUrl = (process.env.APP_URL || '').trim();
-  if (envUrl && envUrl !== 'MY_APP_URL' && envUrl.startsWith('http')) {
-    return envUrl.replace(/\/+$/, '');
+  const envUrlRaw = cleanEnvValue(process.env.APP_URL);
+  if (envUrlRaw) {
+    const normalized = /^https?:\/\//i.test(envUrlRaw) ? envUrlRaw : `https://${envUrlRaw}`;
+    try {
+      return new URL(normalized).origin;
+    } catch {
+      // ignore malformed APP_URL and fall back to request headers
+    }
   }
   const origin = req.headers.origin;
   if (origin && origin.startsWith('http')) {
@@ -266,8 +378,15 @@ function verifyMutationCsrf(req: Request, res: Response, next: NextFunction): vo
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
     const xrw = req.headers['x-requested-with'];
     const origin = req.headers.origin;
-    const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
-    const originMatches = origin ? origin.includes(host.split(',')[0].trim()) : false;
+    const host = ((req.headers['x-forwarded-host'] as string) || req.headers.host || '').split(',')[0].trim();
+    let originMatches = false;
+    if (origin && host) {
+      try {
+        originMatches = new URL(origin).host === host;
+      } catch {
+        originMatches = false;
+      }
+    }
     if (xrw !== 'PitchPilot' && !originMatches) {
       res.status(403).json({ error: 'CSRF check failed' });
       return;
@@ -356,8 +475,8 @@ async function requireSession(req: AuthedRequest, res: Response, next: NextFunct
 }
 
 function getGeminiClient(): GoogleGenAI | null {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key || key === 'MY_GEMINI_API_KEY' || key.trim().length < 10) {
+  const key = cleanEnvValue(process.env.GEMINI_API_KEY);
+  if (!key || key.length < 10) {
     return null;
   }
   return new GoogleGenAI({
@@ -369,15 +488,70 @@ function getGeminiClient(): GoogleGenAI | null {
 export function createApiApp() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '2mb' }));
+  const jsonParser = express.json({ limit: '2mb' });
+  app.use((req, res, next) => {
+    if (req.body !== undefined && req.body !== null && typeof req.body === 'object') {
+      (req as Request & { _body?: boolean })._body = true;
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
 
-  // Healthcheck
+  // Safe Healthcheck (reports env variable presence without exposing secret values)
   app.get('/api/health', (_req, res) => {
+    const resolvedUrl =
+      normalizeSupabaseUrl(process.env.VITE_SUPABASE_URL, 'VITE_SUPABASE_URL') ||
+      normalizeSupabaseUrl(process.env.SUPABASE_URL, 'SUPABASE_URL');
+    const resolvedKey =
+      normalizeSupabaseKey(process.env.VITE_SUPABASE_ANON_KEY, 'VITE_SUPABASE_ANON_KEY') ||
+      normalizeSupabaseKey(process.env.SUPABASE_ANON_KEY, 'SUPABASE_ANON_KEY');
+    const cfg = resolvedUrl && resolvedKey ? { url: resolvedUrl, anonKey: resolvedKey } : null;
+    const hasViteUrl = Boolean(cleanEnvValue(process.env.VITE_SUPABASE_URL, 'VITE_SUPABASE_URL'));
+    const hasViteAnonKey = Boolean(cleanEnvValue(process.env.VITE_SUPABASE_ANON_KEY, 'VITE_SUPABASE_ANON_KEY'));
+    const hasLegacyUrl = Boolean(cleanEnvValue(process.env.SUPABASE_URL, 'SUPABASE_URL'));
+    const hasLegacyKey = Boolean(cleanEnvValue(process.env.SUPABASE_ANON_KEY, 'SUPABASE_ANON_KEY'));
+    const hasAppUrl = Boolean(cleanEnvValue(process.env.APP_URL, 'APP_URL'));
+    const hasGemini = Boolean(getGeminiClient());
+
+    const rawUrlClean =
+      cleanEnvValue(process.env.VITE_SUPABASE_URL, 'VITE_SUPABASE_URL') ||
+      cleanEnvValue(process.env.SUPABASE_URL, 'SUPABASE_URL');
+    let supabaseUrlStatus: 'ok' | 'missing' | 'non_http_protocol' | 'invalid_url' = 'ok';
+    if (resolvedUrl) {
+      supabaseUrlStatus = 'ok';
+    } else if (!rawUrlClean) {
+      supabaseUrlStatus = 'missing';
+    } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawUrlClean) && !/^https?:\/\//i.test(rawUrlClean)) {
+      supabaseUrlStatus = 'non_http_protocol';
+    } else {
+      supabaseUrlStatus = 'invalid_url';
+    }
+
     res.json({
       status: 'ok',
       service: 'PitchPilot AI',
       runtime: isVercel ? 'vercel-serverless' : 'node-express',
-      supabaseConfigured: Boolean(getSupabaseConfig()),
+      supabaseConfigured: Boolean(cfg),
+      authMode: cfg ? 'supabase' : isVercel ? 'unconfigured' : 'local',
+      env: {
+        VITE_SUPABASE_URL: hasViteUrl,
+        VITE_SUPABASE_ANON_KEY: hasViteAnonKey,
+        APP_URL: hasAppUrl,
+        GEMINI_API_KEY: hasGemini,
+        supabaseUrlPresent: hasViteUrl || hasLegacyUrl,
+        supabaseAnonKeyPresent: hasViteAnonKey || hasLegacyKey,
+        supabaseUrlValid: Boolean(resolvedUrl),
+        supabaseUrlStatus,
+        supabaseKeyValid: Boolean(resolvedKey),
+        supabaseKeyFormat: !resolvedKey
+          ? 'missing'
+          : resolvedKey.startsWith('sb_publishable_')
+            ? 'sb_publishable'
+            : resolvedKey.startsWith('eyJ')
+              ? 'legacy_jwt'
+              : 'custom',
+      },
     });
   });
 
@@ -439,6 +613,10 @@ export function createApiApp() {
         }
         if (!data.user) {
           res.status(400).json({ error: 'Registration did not return a user account.' });
+          return;
+        }
+        if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          res.status(409).json({ error: 'An account with this email already exists. Please sign in instead.' });
           return;
         }
 
@@ -552,6 +730,20 @@ export function createApiApp() {
             .maybeSingle();
           if (!profRes.error && profRes.data) {
             profileRow = profRes.data;
+          } else if (!profRes.error && !profRes.data) {
+            const meta = data.user.user_metadata || {};
+            const seedProfile = {
+              id: data.user.id,
+              name: String(meta.name || data.user.email?.split('@')[0] || 'Founder'),
+              email: data.user.email || cleanEmail,
+              role: String(meta.role || 'Startup Founder'),
+              company: String(meta.company || ''),
+              bio: String(meta.bio || ''),
+            };
+            const upsertRes = await authed.from('profiles').upsert(seedProfile).select('*').maybeSingle();
+            if (!upsertRes.error && upsertRes.data) {
+              profileRow = upsertRes.data;
+            }
           }
         }
 
@@ -591,9 +783,10 @@ export function createApiApp() {
   });
 
   app.post('/api/auth/logout', verifyMutationCsrf, async (req, res) => {
-    const resolved = await resolveSupabaseAuth(req, res).catch(() => null);
-    if (resolved) {
-      await resolved.client.auth.signOut().catch(() => null);
+    const cookies = parseCookies(req);
+    const token = extractBearerToken(req) || cookies[SB_ACCESS_COOKIE] || '';
+    if (token && getSupabaseConfig()) {
+      await supabaseSignOutAuthedUser(token);
     }
     clearAuthCookies(req, res);
     res.json({ ok: true });
@@ -612,7 +805,22 @@ export function createApiApp() {
         .select('*')
         .eq('id', resolved.user.id)
         .maybeSingle();
-      const profileRow = !profRes.error ? profRes.data : null;
+      let profileRow = !profRes.error ? profRes.data : null;
+      if (!profRes.error && !profileRow) {
+        const meta = resolved.user.user_metadata || {};
+        const seedProfile = {
+          id: resolved.user.id,
+          name: String(meta.name || resolved.user.email?.split('@')[0] || 'Founder'),
+          email: resolved.user.email || '',
+          role: String(meta.role || 'Startup Founder'),
+          company: String(meta.company || ''),
+          bio: String(meta.bio || ''),
+        };
+        const upsertRes = await resolved.client.from('profiles').upsert(seedProfile).select('*').maybeSingle();
+        if (!upsertRes.error && upsertRes.data) {
+          profileRow = upsertRes.data;
+        }
+      }
       res.json({
         user: mapSupabaseUser(resolved.user, profileRow),
         supabaseConfigured: true,
@@ -742,9 +950,9 @@ export function createApiApp() {
         res.status(401).json({ error: 'Open the password recovery link from your email first.' });
         return;
       }
-      const { error } = await resolved.client.auth.updateUser({ password: cleanPassword });
+      const { error } = await supabaseUpdateAuthedUser(resolved.token, { password: cleanPassword });
       if (error) {
-        res.status(400).json({ error: error.message });
+        res.status(400).json({ error });
         return;
       }
       res.json({ ok: true });
@@ -783,31 +991,31 @@ export function createApiApp() {
     const cleanCompany = typeof company === 'string' ? company.trim().slice(0, 80) : undefined;
     const cleanBio = typeof bio === 'string' ? bio.trim().slice(0, 300) : undefined;
 
-    if (req.supabaseUser && req.supabaseClient) {
+    if (req.supabaseUser && req.supabaseClient && req.accessToken) {
       const updates: Record<string, string> = {};
       if (cleanName !== undefined) updates.name = cleanName;
       if (cleanRole !== undefined) updates.role = cleanRole;
       if (cleanCompany !== undefined) updates.company = cleanCompany;
       if (cleanBio !== undefined) updates.bio = cleanBio;
 
-      const { data, error } = await req.supabaseClient.auth.updateUser({ data: updates });
-      if (error || !data.user) {
-        res.status(400).json({ error: error?.message || 'Failed to update profile.' });
+      const { user: updatedUser, error } = await supabaseUpdateAuthedUser(req.accessToken, { data: updates });
+      if (error || !updatedUser) {
+        res.status(400).json({ error: error || 'Failed to update profile.' });
         return;
       }
 
       const profilePayload = {
-        id: data.user.id,
-        name: cleanName || String(data.user.user_metadata?.name || 'Founder'),
-        email: data.user.email || '',
-        role: cleanRole ?? String(data.user.user_metadata?.role || 'Startup Founder'),
-        company: cleanCompany ?? String(data.user.user_metadata?.company || ''),
-        bio: cleanBio ?? String(data.user.user_metadata?.bio || ''),
+        id: updatedUser.id,
+        name: cleanName || String(updatedUser.user_metadata?.name || 'Founder'),
+        email: updatedUser.email || '',
+        role: cleanRole ?? String(updatedUser.user_metadata?.role || 'Startup Founder'),
+        company: cleanCompany ?? String(updatedUser.user_metadata?.company || ''),
+        bio: cleanBio ?? String(updatedUser.user_metadata?.bio || ''),
         updated_at: new Date().toISOString(),
       };
       await req.supabaseClient.from('profiles').upsert(profilePayload);
 
-      res.json({ user: mapSupabaseUser(data.user, profilePayload) });
+      res.json({ user: mapSupabaseUser(updatedUser, profilePayload) });
       return;
     }
 

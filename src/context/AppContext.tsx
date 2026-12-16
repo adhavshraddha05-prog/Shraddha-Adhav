@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { createInitialDemoWorkspace } from '../data/demoProjects.ts';
 import { isSupabaseConfigured, supabase } from '../lib/supabase.ts';
 import type { ActivityItem, StartupProject, UserProfile } from '../types/startup.ts';
@@ -102,6 +102,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [geminiAvailable, setGeminiAvailable] = useState(false);
   const [supabaseReady, setSupabaseReady] = useState(isSupabaseConfigured);
   const [recoveryMode, setRecoveryMode] = useState(false);
+  const recoveryModeRef = useRef(false);
   const [projects, setProjects] = useState<StartupProject[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
@@ -121,6 +122,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const clearRecoveryMode = useCallback(() => {
+    recoveryModeRef.current = false;
     setRecoveryMode(false);
   }, []);
 
@@ -195,6 +197,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'PASSWORD_RECOVERY') {
+        recoveryModeRef.current = true;
         setRecoveryMode(true);
         setRoute('auth');
         pushToast({
@@ -208,8 +211,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setProjects([]);
           setActivities([]);
         }
-      } else if (event === 'SIGNED_IN' && session?.user && !recoveryMode) {
+      } else if (event === 'SIGNED_IN' && session?.user && !recoveryModeRef.current) {
         const meta = session.user.user_metadata || {};
+        localStorage.removeItem(DEMO_FLAG_KEY);
+        setIsDemoMode(false);
         setUser({
           id: session.user.id,
           name: String(meta.name || session.user.email?.split('@')[0] || 'Founder'),
@@ -221,13 +226,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           authProvider: 'supabase',
           createdAt: session.user.created_at || new Date().toISOString(),
         });
+        setRoute((prev) => (prev === 'landing' || prev === 'auth' ? 'dashboard' : prev));
+        void fetchServerProjects();
       }
     });
 
     return () => {
       subscription.unsubscribe();
     };
-  }, [pushToast, recoveryMode]);
+  }, [fetchServerProjects, pushToast]);
 
   useEffect(() => {
     let mounted = true;
@@ -337,6 +344,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         localStorage.removeItem(DEMO_FLAG_KEY);
         setIsDemoMode(false);
+        recoveryModeRef.current = false;
         setRecoveryMode(false);
         setUser(data.user);
         await fetchServerProjects();
@@ -407,6 +415,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     localStorage.removeItem(DEMO_FLAG_KEY);
     setIsDemoMode(false);
+    recoveryModeRef.current = false;
     setRecoveryMode(false);
     setUser(null);
     setProjects([]);

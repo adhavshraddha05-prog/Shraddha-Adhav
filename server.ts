@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './src/server/app.ts';
 
-dotenv.config();
+dotenv.config({ override: false });
 
 const PORT = Number(process.env.PORT) || 3000;
 

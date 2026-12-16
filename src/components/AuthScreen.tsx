@@ -96,9 +96,12 @@ export const AuthScreen: React.FC = () => {
               setError(updErr.message);
             } else {
               clearRecoveryMode();
-              pushToast({ type: 'success', title: 'Password updated. You can now access your workspace.' });
-              setMode('login');
+              if (typeof window !== 'undefined' && window.location.hash) {
+                window.history.replaceState(null, '', window.location.pathname + window.location.search);
+              }
+              pushToast({ type: 'success', title: 'Password updated. Welcome back to your workspace.' });
               setPassword('');
+              setRoute('dashboard');
             }
             return;
           }
