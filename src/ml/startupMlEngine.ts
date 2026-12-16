@@ -373,12 +373,26 @@ export function findSimilarStartups(input: StartupIdeaInput): SimilarStartupMatc
 // 5. TensorFlow.js Neural Network Feasibility & Readiness Regressor
 // ---------------------------------------------------------------------------
 let cachedTfModel: tf.Sequential | null = null;
+let pendingTrainingPromise: Promise<{ model: tf.Sequential; stats: typeof modelTrainingStats }> | null = null;
 let modelTrainingStats = {
   trainedEpochs: 45,
   finalLoss: 0.0114,
   architecture: 'Dense(10→16, ReLU) → Dense(12, ReLU) → Dense(4, Sigmoid)',
   trainingSamples: 48,
 };
+
+async function ensureTfBackend(): Promise<void> {
+  try {
+    await tf.ready();
+    if (!tf.getBackend()) {
+      await tf.setBackend('cpu');
+      await tf.ready();
+    }
+  } catch {
+    await tf.setBackend('cpu');
+    await tf.ready();
+  }
+}
 
 function generateCalibrationDataset(): { xs: number[][]; ys: number[][] } {
   // Deterministic 48-sample startup calibration dataset for training the TF.js neural scorer
@@ -407,18 +421,10 @@ function generateCalibrationDataset(): { xs: number[][]; ys: number[][] } {
   return { xs, ys };
 }
 
-export async function getOrTrainNeuralModel(forceRetrain = false): Promise<{
+async function trainSequentialModel(): Promise<{
   model: tf.Sequential;
   stats: typeof modelTrainingStats;
 }> {
-  if (cachedTfModel && !forceRetrain) {
-    return { model: cachedTfModel, stats: modelTrainingStats };
-  }
-
-  if (cachedTfModel) {
-    cachedTfModel.dispose();
-  }
-
   const model = tf.sequential();
   model.add(tf.layers.dense({ inputShape: [10], units: 16, activation: 'relu' }));
   model.add(tf.layers.dense({ units: 12, activation: 'relu' }));
@@ -433,27 +439,70 @@ export async function getOrTrainNeuralModel(forceRetrain = false): Promise<{
   const xTensor = tf.tensor2d(xs);
   const yTensor = tf.tensor2d(ys);
 
-  const history = await model.fit(xTensor, yTensor, {
-    epochs: 45,
-    batchSize: 16,
-    verbose: 0,
-  });
+  try {
+    const history = await model.fit(xTensor, yTensor, {
+      epochs: 45,
+      batchSize: 16,
+      verbose: 0,
+    });
 
-  const lossHistory = history.history.loss;
-  const lastLoss = Number(lossHistory[lossHistory.length - 1] ?? 0.012);
+    const lossHistory = history.history.loss;
+    const rawLoss = Number(lossHistory[lossHistory.length - 1] ?? 0.012);
+    const lastLoss = Number.isFinite(rawLoss) ? rawLoss : 0.012;
 
-  xTensor.dispose();
-  yTensor.dispose();
+    modelTrainingStats = {
+      trainedEpochs: 45,
+      finalLoss: Number(lastLoss.toFixed(5)),
+      architecture: 'Dense(10→16, ReLU) → Dense(12, ReLU) → Dense(4, Sigmoid)',
+      trainingSamples: xs.length,
+    };
 
-  cachedTfModel = model;
-  modelTrainingStats = {
-    trainedEpochs: 45,
-    finalLoss: Number(lastLoss.toFixed(5)),
-    architecture: 'Dense(10→16, ReLU) → Dense(12, ReLU) → Dense(4, Sigmoid)',
-    trainingSamples: xs.length,
-  };
+    return { model, stats: modelTrainingStats };
+  } finally {
+    xTensor.dispose();
+    yTensor.dispose();
+  }
+}
 
-  return { model, stats: modelTrainingStats };
+export async function getOrTrainNeuralModel(forceRetrain = false): Promise<{
+  model: tf.Sequential;
+  stats: typeof modelTrainingStats;
+}> {
+  if (cachedTfModel && !forceRetrain) {
+    return { model: cachedTfModel, stats: modelTrainingStats };
+  }
+
+  if (pendingTrainingPromise && !forceRetrain) {
+    return pendingTrainingPromise;
+  }
+
+  pendingTrainingPromise = (async () => {
+    await ensureTfBackend();
+
+    if (cachedTfModel) {
+      cachedTfModel.dispose();
+      cachedTfModel = null;
+    }
+
+    try {
+      const trained = await trainSequentialModel();
+      cachedTfModel = trained.model;
+      return trained;
+    } catch {
+      // Fallback cleanly to CPU backend if WebGL fails in restricted environments
+      await tf.setBackend('cpu');
+      await tf.ready();
+      const trained = await trainSequentialModel();
+      cachedTfModel = trained.model;
+      return trained;
+    }
+  })();
+
+  try {
+    return await pendingTrainingPromise;
+  } finally {
+    pendingTrainingPromise = null;
+  }
 }
 
 export function getNeuralModelStats() {
@@ -559,25 +608,69 @@ export function extractFeatureVector(input: StartupIdeaInput): {
 // ---------------------------------------------------------------------------
 // 7. Full Startup Analysis Orchestrator
 // ---------------------------------------------------------------------------
-export async function runStartupMlAnalysis(input: StartupIdeaInput): Promise<{
+export async function runStartupMlAnalysis(rawInput: StartupIdeaInput): Promise<{
   analysis: StartupAnalysisResult;
   checklist: ChecklistTask[];
   pitchDeck: PitchSlide[];
 }> {
+  const input: StartupIdeaInput = {
+    startupName: (rawInput.startupName || '').trim(),
+    description: (rawInput.description || rawInput.proposedSolution || '').trim(),
+    problemStatement: (rawInput.problemStatement || '').trim(),
+    proposedSolution: (rawInput.proposedSolution || '').trim(),
+    targetAudience: (rawInput.targetAudience || '').trim() || 'Early adopter digital buyers',
+    industry: (rawInput.industry || '').trim() || 'B2B SaaS & AI',
+    location: (rawInput.location || '').trim() || 'Global Markets',
+    estimatedInvestment: Math.max(1000, Number(rawInput.estimatedInvestment) || 50000),
+    revenueModel: (rawInput.revenueModel || '').trim() || 'B2B SaaS Subscription',
+    productPricing: Math.max(1, Number(rawInput.productPricing) || 49),
+    existingCompetitors: (rawInput.existingCompetitors || '').trim(),
+    uniqueFeatures: (rawInput.uniqueFeatures || '').trim() || 'Vertical workflow automation',
+    customerValidation: (rawInput.customerValidation || '').trim(),
+  };
+
+  if (!input.startupName || !input.problemStatement || !input.proposedSolution) {
+    throw new Error('Startup Name, Problem Statement, and Proposed Solution are required for ML analysis.');
+  }
+
   const { predictedCategory, confidence, distribution } = classifyStartupCategory(input);
   const similarStartups = findSimilarStartups(input);
   const { vector, labeledFeatures } = extractFeatureVector(input);
 
-  const { model } = await getOrTrainNeuralModel(false);
-  const inputTensor = tf.tensor2d([vector]);
-  const predTensor = model.predict(inputTensor) as tf.Tensor;
-  const predValues = await predTensor.data();
-  inputTensor.dispose();
-  predTensor.dispose();
+  const predictScores = async (retrainOnCpu = false): Promise<Float32Array | Int32Array | Uint8Array> => {
+    if (retrainOnCpu) {
+      await tf.setBackend('cpu');
+      await tf.ready();
+    }
+    const { model } = await getOrTrainNeuralModel(retrainOnCpu);
+    const inputTensor = tf.tensor2d([vector]);
+    let predTensor: tf.Tensor | null = null;
+    try {
+      predTensor = model.predict(inputTensor) as tf.Tensor;
+      return await predTensor.data();
+    } finally {
+      inputTensor.dispose();
+      predTensor?.dispose();
+    }
+  };
+
+  let predValues = await predictScores(false);
+  if (
+    predValues.length < 4 ||
+    !Number.isFinite(predValues[0]) ||
+    !Number.isFinite(predValues[1]) ||
+    !Number.isFinite(predValues[2]) ||
+    !Number.isFinite(predValues[3])
+  ) {
+    predValues = await predictScores(true);
+  }
 
   // Blend neural network prediction with deterministic domain heuristics for crisp explainability
-  const blend = (nnVal: number, heuristicVal: number) =>
-    Math.min(96, Math.max(28, Math.round((nnVal * 0.6 + heuristicVal * 0.4) * 100)));
+  const blend = (nnVal: number, heuristicVal: number) => {
+    const safeNn = Number.isFinite(nnVal) ? nnVal : heuristicVal;
+    const safeHeur = Number.isFinite(heuristicVal) ? heuristicVal : 0.55;
+    return Math.min(96, Math.max(28, Math.round((safeNn * 0.6 + safeHeur * 0.4) * 100)));
+  };
 
   const marketPotentialScore = blend(predValues[0], (vector[2] + vector[9] + vector[0]) / 3);
   const feasibilityScore = blend(predValues[1], (vector[1] + vector[4] + vector[7]) / 3);

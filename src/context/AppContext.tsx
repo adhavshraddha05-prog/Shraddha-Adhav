@@ -1,7 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { createInitialDemoWorkspace } from '../data/demoProjects.ts';
 import { isSupabaseConfigured, supabase } from '../lib/supabase.ts';
-import type { ActivityItem, StartupProject, UserProfile } from '../types/startup.ts';
+import { calculateFinancialSummary, deriveDefaultFinancialParams } from '../ml/financialEngine.ts';
+import type { ActivityItem, StartupIdeaInput, StartupProject, UserProfile } from '../types/startup.ts';
 
 export type AppRoute =
   | 'landing'
@@ -20,6 +21,13 @@ export interface ToastMessage {
   type: 'success' | 'error' | 'info';
   title: string;
   description?: string;
+}
+
+export interface SaveProjectResult {
+  ok: boolean;
+  error?: string;
+  code?: string;
+  project?: StartupProject;
 }
 
 interface AppContextValue {
@@ -61,8 +69,8 @@ interface AppContextValue {
   logoutUser: () => Promise<void>;
   verifyEmail: (code?: string) => Promise<boolean>;
   updateProfile: (payload: { name: string; role: string; company: string; bio: string }) => Promise<boolean>;
-  saveNewProject: (project: StartupProject) => Promise<void>;
-  updateProject: (project: StartupProject, activity?: { type: ActivityItem['type']; description: string }) => Promise<void>;
+  saveNewProject: (project: StartupProject) => Promise<SaveProjectResult>;
+  updateProject: (project: StartupProject, activity?: { type: ActivityItem['type']; description: string }) => Promise<boolean>;
   deleteProject: (id: string) => Promise<void>;
   resetDemoWorkspace: () => Promise<void>;
 }
@@ -73,21 +81,136 @@ const DEMO_FLAG_KEY = 'pitchpilot_demo_active_v2';
 
 const AppContext = createContext<AppContextValue | null>(null);
 
-async function apiFetch(url: string, options: RequestInit = {}) {
+// Keep active Supabase access token in memory so API calls always include a Bearer token
+// even if browser cookie storage is blocked or Supabase session hydration lags.
+let activeAccessToken: string | null = null;
+
+function setActiveAccessToken(token: string | null) {
+  activeAccessToken = token || null;
+}
+
+export function normalizeProjectClient(raw: any): StartupProject {
+  const inputRaw = raw?.input && typeof raw.input === 'object' ? raw.input : {};
+  const normalizedInput: StartupIdeaInput = {
+    startupName: String(inputRaw.startupName || 'Untitled Startup'),
+    description: String(inputRaw.description || ''),
+    problemStatement: String(inputRaw.problemStatement || ''),
+    proposedSolution: String(inputRaw.proposedSolution || ''),
+    targetAudience: String(inputRaw.targetAudience || ''),
+    industry: String(inputRaw.industry || 'B2B SaaS & AI'),
+    location: String(inputRaw.location || ''),
+    estimatedInvestment: Number(inputRaw.estimatedInvestment) || 50000,
+    revenueModel: String(inputRaw.revenueModel || 'B2B SaaS Subscription'),
+    productPricing: Number(inputRaw.productPricing) || 49,
+    existingCompetitors: String(inputRaw.existingCompetitors || ''),
+    uniqueFeatures: String(inputRaw.uniqueFeatures || ''),
+    customerValidation: String(inputRaw.customerValidation || ''),
+  };
+
+  const analysisRaw = raw?.analysis && typeof raw.analysis === 'object' ? raw.analysis : {};
+  const swotRaw = analysisRaw.swot && typeof analysisRaw.swot === 'object' ? analysisRaw.swot : {};
+
+  const financialParams =
+    raw?.financialParams && typeof raw.financialParams === 'object' && Number.isFinite(Number(raw.financialParams.initialCapital))
+      ? raw.financialParams
+      : deriveDefaultFinancialParams(normalizedInput);
+
+  const financialSummary =
+    raw?.financialSummary && typeof raw.financialSummary === 'object' && Array.isArray(raw.financialSummary.projections)
+      ? raw.financialSummary
+      : calculateFinancialSummary(financialParams);
+
+  const now = new Date().toISOString();
+
+  return {
+    id: String(raw?.id || `proj-${Date.now()}`),
+    userId: String(raw?.userId || ''),
+    input: normalizedInput,
+    analysis: {
+      summary: String(analysisRaw.summary || ''),
+      predictedCategory: String(analysisRaw.predictedCategory || normalizedInput.industry || 'B2B SaaS & AI'),
+      categoryConfidence: Number.isFinite(Number(analysisRaw.categoryConfidence))
+        ? Number(analysisRaw.categoryConfidence)
+        : 0,
+      categoryDistribution: Array.isArray(analysisRaw.categoryDistribution) ? analysisRaw.categoryDistribution : [],
+      marketPotentialScore: Number.isFinite(Number(analysisRaw.marketPotentialScore))
+        ? Number(analysisRaw.marketPotentialScore)
+        : 0,
+      feasibilityScore: Number.isFinite(Number(analysisRaw.feasibilityScore))
+        ? Number(analysisRaw.feasibilityScore)
+        : 0,
+      financialViabilityScore: Number.isFinite(Number(analysisRaw.financialViabilityScore))
+        ? Number(analysisRaw.financialViabilityScore)
+        : 0,
+      investorReadinessScore: Number.isFinite(Number(analysisRaw.investorReadinessScore))
+        ? Number(analysisRaw.investorReadinessScore)
+        : 0,
+      riskLevel: analysisRaw.riskLevel || 'Moderate',
+      verdict: String(analysisRaw.verdict || ''),
+      mlFeatureVector: Array.isArray(analysisRaw.mlFeatureVector) ? analysisRaw.mlFeatureVector : [],
+      dimensionScores: Array.isArray(analysisRaw.dimensionScores) ? analysisRaw.dimensionScores : [],
+      similarStartups: Array.isArray(analysisRaw.similarStartups) ? analysisRaw.similarStartups : [],
+      competitors: Array.isArray(analysisRaw.competitors) ? analysisRaw.competitors : [],
+      swot: {
+        strengths: Array.isArray(swotRaw.strengths) ? swotRaw.strengths : [],
+        weaknesses: Array.isArray(swotRaw.weaknesses) ? swotRaw.weaknesses : [],
+        opportunities: Array.isArray(swotRaw.opportunities) ? swotRaw.opportunities : [],
+        threats: Array.isArray(swotRaw.threats) ? swotRaw.threats : [],
+      },
+      recommendations: Array.isArray(analysisRaw.recommendations) ? analysisRaw.recommendations : [],
+      roadmap: Array.isArray(analysisRaw.roadmap) ? analysisRaw.roadmap : [],
+      geminiEnriched: analysisRaw.geminiEnriched,
+    },
+    financialParams,
+    financialSummary,
+    checklist: Array.isArray(raw?.checklist) ? raw.checklist : [],
+    scoreHistory: Array.isArray(raw?.scoreHistory) ? raw.scoreHistory : [],
+    pitchDeck: Array.isArray(raw?.pitchDeck) ? raw.pitchDeck : [],
+    generatedPitchDecksCount: Number(raw?.generatedPitchDecksCount) || 0,
+    interviewHistory: Array.isArray(raw?.interviewHistory) ? raw.interviewHistory : [],
+    status: raw?.status || 'Active',
+    createdAt: String(raw?.createdAt || now),
+    updatedAt: String(raw?.updatedAt || now),
+  };
+}
+
+export async function apiFetch(url: string, options: RequestInit = {}, isRetry = false): Promise<Response> {
   const headers = new Headers(options.headers);
   headers.set('X-Requested-With', 'PitchPilot');
   if (typeof options.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  if (isSupabaseConfigured && supabase && !headers.has('Authorization')) {
-    const { data } = await supabase.auth.getSession();
-    if (data.session?.access_token) {
-      headers.set('Authorization', `Bearer ${data.session.access_token}`);
+  if (!headers.has('Authorization')) {
+    let token = activeAccessToken;
+    if (!token && isSupabaseConfigured && supabase) {
+      const { data } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+      token = data.session?.access_token || null;
+      if (token) setActiveAccessToken(token);
+    }
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
     }
   }
 
-  return fetch(url, { ...options, headers, credentials: 'include' });
+  const res = await fetch(url, { ...options, headers, credentials: 'include' });
+
+  if (res.status === 401 && !isRetry && isSupabaseConfigured && supabase) {
+    const refreshed = await supabase.auth.refreshSession().catch(() => null);
+    const nextToken = refreshed?.data?.session?.access_token;
+    if (nextToken) {
+      setActiveAccessToken(nextToken);
+      const retryHeaders = new Headers(options.headers);
+      retryHeaders.set('X-Requested-With', 'PitchPilot');
+      if (typeof options.body === 'string' && !retryHeaders.has('Content-Type')) {
+        retryHeaders.set('Content-Type', 'application/json');
+      }
+      retryHeaders.set('Authorization', `Bearer ${nextToken}`);
+      return fetch(url, { ...options, headers: retryHeaders, credentials: 'include' });
+    }
+  }
+
+  return res;
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -103,6 +226,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [supabaseReady, setSupabaseReady] = useState(isSupabaseConfigured);
   const [recoveryMode, setRecoveryMode] = useState(false);
   const recoveryModeRef = useRef(false);
+  const authInFlightRef = useRef(false);
   const [projects, setProjects] = useState<StartupProject[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
@@ -149,17 +273,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed.projects) && parsed.projects.length > 0) {
-          setProjects(parsed.projects);
+          const normalizedList = parsed.projects.map(normalizeProjectClient);
+          setProjects(normalizedList);
           setActivities(Array.isArray(parsed.activities) ? parsed.activities : []);
-          setActiveProjectId(parsed.projects[0].id);
+          setActiveProjectId((prev) =>
+            prev && normalizedList.some((p: StartupProject) => p.id === prev) ? prev : normalizedList[0].id
+          );
           return;
         }
       }
       const seeded = await createInitialDemoWorkspace();
-      setProjects(seeded.projects);
+      const normalizedSeeded = seeded.projects.map(normalizeProjectClient);
+      setProjects(normalizedSeeded);
       setActivities(seeded.activities);
-      setActiveProjectId(seeded.projects[0]?.id ?? null);
-      persistDemoLocal(seeded.projects, seeded.activities);
+      setActiveProjectId(normalizedSeeded[0]?.id ?? null);
+      persistDemoLocal(normalizedSeeded, seeded.activities);
     } finally {
       setProjectsLoading(false);
     }
@@ -171,20 +299,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const res = await apiFetch('/api/projects');
       if (res.ok) {
         const data = await res.json();
-        const list = Array.isArray(data.projects) ? data.projects : [];
+        const rawList = Array.isArray(data.projects) ? data.projects : [];
+        const list = rawList.map(normalizeProjectClient);
         setProjects(list);
         setActivities(Array.isArray(data.activities) ? data.activities : []);
-        setActiveProjectId(list[0]?.id ?? null);
+        setActiveProjectId((prev) =>
+          prev && list.some((p: StartupProject) => p.id === prev) ? prev : list[0]?.id ?? null
+        );
       } else {
         const errData = await res.json().catch(() => null);
         if (errData?.code === 'SCHEMA_MISSING') {
           pushToast({
             type: 'error',
             title: 'Database Setup Required',
-            description: 'Run supabase/schema.sql in your Supabase SQL Editor to enable project persistence.',
+            description: 'Run supabase/migrations/20261216_ensure_startup_projects.sql in Supabase SQL Editor.',
+          });
+        } else if (res.status >= 400 && errData?.error) {
+          pushToast({
+            type: 'error',
+            title: 'Could not load saved projects',
+            description: errData.error,
           });
         }
       }
+    } catch {
+      pushToast({
+        type: 'error',
+        title: 'Network error loading projects',
+        description: 'Could not reach /api/projects. Check your connection and try again.',
+      });
     } finally {
       setProjectsLoading(false);
     }
@@ -196,6 +339,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
+      if (session?.access_token) {
+        setActiveAccessToken(session.access_token);
+      }
+
       if (event === 'PASSWORD_RECOVERY') {
         recoveryModeRef.current = true;
         setRecoveryMode(true);
@@ -206,12 +353,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           description: 'Enter a new password to complete account recovery.',
         });
       } else if (event === 'SIGNED_OUT') {
+        setActiveAccessToken(null);
         if (localStorage.getItem(DEMO_FLAG_KEY) !== 'true') {
           setUser(null);
           setProjects([]);
           setActivities([]);
+          setActiveProjectId(null);
         }
       } else if (event === 'SIGNED_IN' && session?.user && !recoveryModeRef.current) {
+        if (authInFlightRef.current) {
+          return;
+        }
         const meta = session.user.user_metadata || {};
         localStorage.removeItem(DEMO_FLAG_KEY);
         setIsDemoMode(false);
@@ -254,6 +406,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const activeSbToken = sbSessionRes?.data?.session?.access_token;
+        if (activeSbToken) {
+          setActiveAccessToken(activeSbToken);
+        }
+
         const authRes = await apiFetch('/api/auth/me', {
           headers: activeSbToken ? { Authorization: `Bearer ${activeSbToken}` } : undefined,
         }).catch(() => null);
@@ -272,6 +428,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         if (mounted && localStorage.getItem(DEMO_FLAG_KEY) === 'true') {
+          setActiveAccessToken(null);
           setIsDemoMode(true);
           setUser({
             id: 'demo-founder',
@@ -297,6 +454,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [fetchServerProjects, loadDemoData]);
 
   const enterDemoMode = useCallback(async () => {
+    setActiveAccessToken(null);
     localStorage.setItem(DEMO_FLAG_KEY, 'true');
     setIsDemoMode(true);
     setUser({
@@ -325,6 +483,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loginUser = useCallback(
     async (email: string, password: string) => {
+      authInFlightRef.current = true;
       try {
         const res = await apiFetch('/api/auth/login', {
           method: 'POST',
@@ -335,11 +494,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return { ok: false, error: data.error || 'Login failed.' };
         }
 
+        if (data.session?.access_token) {
+          setActiveAccessToken(data.session.access_token);
+        }
+
         if (isSupabaseConfigured && supabase && data.session?.access_token && data.session?.refresh_token) {
           await supabase.auth.setSession({
             access_token: data.session.access_token,
             refresh_token: data.session.refresh_token,
-          });
+          }).catch(() => null);
         }
 
         localStorage.removeItem(DEMO_FLAG_KEY);
@@ -353,6 +516,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: true };
       } catch {
         return { ok: false, error: 'Unable to reach authentication server.' };
+      } finally {
+        authInFlightRef.current = false;
       }
     },
     [fetchServerProjects, pushToast]
@@ -360,6 +525,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const registerUser = useCallback(
     async (payload: { name: string; email: string; password: string; role: string; company: string }) => {
+      authInFlightRef.current = true;
       try {
         const res = await apiFetch('/api/auth/register', {
           method: 'POST',
@@ -379,11 +545,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return { ok: true, requiresEmailVerification: true };
         }
 
+        if (data.session?.access_token) {
+          setActiveAccessToken(data.session.access_token);
+        }
+
         if (isSupabaseConfigured && supabase && data.session?.access_token && data.session?.refresh_token) {
           await supabase.auth.setSession({
             access_token: data.session.access_token,
             refresh_token: data.session.refresh_token,
-          });
+          }).catch(() => null);
         }
 
         localStorage.removeItem(DEMO_FLAG_KEY);
@@ -401,6 +571,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: true, verificationCode: data.verificationCode };
       } catch {
         return { ok: false, error: 'Unable to register right now.' };
+      } finally {
+        authInFlightRef.current = false;
       }
     },
     [pushToast]
@@ -413,6 +585,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         await supabase.auth.signOut().catch(() => null);
       }
     }
+    setActiveAccessToken(null);
     localStorage.removeItem(DEMO_FLAG_KEY);
     setIsDemoMode(false);
     recoveryModeRef.current = false;
@@ -470,17 +643,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const saveNewProject = useCallback(
-    async (project: StartupProject) => {
+    async (project: StartupProject): Promise<SaveProjectResult> => {
+      const normalized = normalizeProjectClient(project);
       if (isDemoMode) {
         const newAct: ActivityItem = {
           id: `act-${Date.now()}`,
           type: 'analysis',
-          projectName: project.input.startupName,
-          description: `Analyzed concept in ${project.analysis.predictedCategory} (${project.analysis.investorReadinessScore}/100 readiness)`,
+          projectName: normalized.input.startupName,
+          description: `Analyzed concept in ${normalized.analysis.predictedCategory} (${normalized.analysis.investorReadinessScore}/100 readiness)`,
           timestamp: new Date().toISOString(),
         };
         setProjects((prev) => {
-          const next = [project, ...prev];
+          const next = [normalized, ...prev.filter((p) => p.id !== normalized.id)];
           setActivities((prevAct) => {
             const nextAct = [newAct, ...prevAct].slice(0, 30);
             persistDemoLocal(next, nextAct);
@@ -488,35 +662,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
           return next;
         });
-        setActiveProjectId(project.id);
-        return;
+        setActiveProjectId(normalized.id);
+        return { ok: true, project: normalized };
       }
 
-      const res = await apiFetch('/api/projects', {
-        method: 'POST',
-        body: JSON.stringify({ project }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setProjects((prev) => [data.project, ...prev]);
-        setActivities(data.activities || []);
-        setActiveProjectId(data.project.id);
-      } else {
-        const err = await res.json().catch(() => ({}));
+      try {
+        const res = await apiFetch('/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({ project: normalized }),
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (res.ok && data?.project) {
+          const savedProject = normalizeProjectClient(data.project);
+          setProjects((prev) => [savedProject, ...prev.filter((p) => p.id !== savedProject.id)]);
+          if (Array.isArray(data.activities)) {
+            setActivities(data.activities);
+          }
+          setActiveProjectId(savedProject.id);
+          return { ok: true, project: savedProject };
+        }
+
+        const errorMsg =
+          data?.error ||
+          (res.status === 401
+            ? 'Your login session expired. Please sign in again to save your startup analysis.'
+            : 'Please verify your Supabase session and database tables.');
+
         pushToast({
           type: 'error',
           title: 'Could not save startup project',
-          description: err.error || 'Please verify your Supabase session and schema.',
+          description: errorMsg,
         });
+        return { ok: false, error: errorMsg, code: data?.code };
+      } catch {
+        const errorMsg = 'Unable to reach server to save your startup analysis.';
+        pushToast({
+          type: 'error',
+          title: 'Network Error',
+          description: errorMsg,
+        });
+        return { ok: false, error: errorMsg };
       }
     },
     [isDemoMode, persistDemoLocal, pushToast]
   );
 
   const updateProject = useCallback(
-    async (project: StartupProject, activity?: { type: ActivityItem['type']; description: string }) => {
+    async (project: StartupProject, activity?: { type: ActivityItem['type']; description: string }): Promise<boolean> => {
       if (isDemoMode) {
-        const stamped = { ...project, updatedAt: new Date().toISOString() };
+        const stamped = normalizeProjectClient({ ...project, updatedAt: new Date().toISOString() });
         setProjects((prev) => {
           const next = prev.map((p) => (p.id === stamped.id ? stamped : p));
           setActivities((prevAct) => {
@@ -537,20 +732,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
           return next;
         });
-        return;
+        return true;
       }
 
-      const res = await apiFetch(`/api/projects/${project.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ project, activity }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setProjects((prev) => prev.map((p) => (p.id === project.id ? data.project : p)));
-        if (Array.isArray(data.activities)) setActivities(data.activities);
-      } else {
-        const err = await res.json().catch(() => ({}));
-        pushToast({ type: 'error', title: err.error || 'Failed to update project' });
+      try {
+        const res = await apiFetch(`/api/projects/${project.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ project, activity }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.project) {
+          const savedProject = normalizeProjectClient(data.project);
+          setProjects((prev) => prev.map((p) => (p.id === project.id ? savedProject : p)));
+          if (Array.isArray(data.activities)) setActivities(data.activities);
+          return true;
+        }
+        pushToast({ type: 'error', title: data?.error || 'Failed to update project' });
+        return false;
+      } catch {
+        pushToast({ type: 'error', title: 'Network error while updating project' });
+        return false;
       }
     },
     [isDemoMode, persistDemoLocal, pushToast]
@@ -571,14 +772,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      const res = await apiFetch(`/api/projects/${id}`, { method: 'DELETE' });
-      if (res.ok) {
+      const res = await apiFetch(`/api/projects/${id}`, { method: 'DELETE' }).catch(() => null);
+      if (res && res.ok) {
         setProjects((prev) => {
           const next = prev.filter((p) => p.id !== id);
           if (activeProjectId === id) setActiveProjectId(next[0]?.id ?? null);
           return next;
         });
         pushToast({ type: 'info', title: 'Startup project deleted' });
+      } else {
+        const err = res ? await res.json().catch(() => ({})) : {};
+        pushToast({ type: 'error', title: err?.error || 'Failed to delete startup project' });
       }
     },
     [activeProjectId, activities, isDemoMode, persistDemoLocal, pushToast]

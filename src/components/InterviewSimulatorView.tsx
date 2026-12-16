@@ -1,6 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Mic, MicOff, Send, Volume2 } from 'lucide-react';
-import { useApp } from '../context/AppContext.tsx';
+import { apiFetch, useApp } from '../context/AppContext.tsx';
 import { evaluateInterviewAnswerLocally } from '../ml/startupMlEngine.ts';
 import type { InterviewMessage, StartupProject } from '../types/startup.ts';
 
@@ -123,9 +123,8 @@ export const InterviewSimulatorView: React.FC = () => {
       let scores = evaluateInterviewAnswerLocally(currentQuestion, answer, persona, activeProject.input);
 
       if (geminiAvailable) {
-        const res = await fetch('/api/ai/interview-eval', {
+        const res = await apiFetch('/api/ai/interview-eval', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'PitchPilot' },
           body: JSON.stringify({
             question: currentQuestion,
             answer,
@@ -180,7 +179,7 @@ export const InterviewSimulatorView: React.FC = () => {
           ? Math.min(97, activeProject.analysis.investorReadinessScore + 2)
           : activeProject.analysis.investorReadinessScore;
 
-      await updateProject(
+      const savedOk = await updateProject(
         {
           ...activeProject,
           interviewHistory: nextHistory,
@@ -207,13 +206,15 @@ export const InterviewSimulatorView: React.FC = () => {
         }
       );
 
-      setAnswer('');
-      setQIndex((prev) => (prev + 1) % questions.length);
-      pushToast({
-        type: 'success',
-        title: `Answer Evaluated: ${scores.overall}/100`,
-        description: 'Session logged to your project improvement timeline.',
-      });
+      if (savedOk) {
+        setAnswer('');
+        setQIndex((prev) => (prev + 1) % questions.length);
+        pushToast({
+          type: 'success',
+          title: `Answer Evaluated: ${scores.overall}/100`,
+          description: 'Session logged to your project improvement timeline.',
+        });
+      }
     } finally {
       setEvaluating(false);
     }

@@ -45,7 +45,7 @@ export const PitchDeckStudioView: React.FC = () => {
     const updatedChecklist = activeProject.checklist.map((c) =>
       c.id === 'chk-6' ? { ...c, completed: true } : c
     );
-    await updateProject(
+    const ok = await updateProject(
       {
         ...activeProject,
         pitchDeck: slides,
@@ -56,7 +56,9 @@ export const PitchDeckStudioView: React.FC = () => {
         description: `Saved edits to ${activeProject.input.startupName} 10-slide investor deck`,
       }
     );
-    pushToast({ type: 'success', title: 'Pitch deck slides saved' });
+    if (ok) {
+      pushToast({ type: 'success', title: 'Pitch deck slides saved' });
+    }
   };
 
   const handleExportPptx = async () => {
@@ -68,28 +70,38 @@ export const PitchDeckStudioView: React.FC = () => {
         generatedPitchDecksCount: (activeProject.generatedPitchDecksCount || 0) + 1,
       };
       await exportPitchDeckToPptx(updated);
-      await updateProject(updated, {
+      const ok = await updateProject(updated, {
         type: 'pitch_deck',
         description: `Exported PowerPoint (.pptx) deck for ${activeProject.input.startupName}`,
       });
-      pushToast({ type: 'success', title: 'PowerPoint (.pptx) downloaded' });
+      if (ok) {
+        pushToast({ type: 'success', title: 'PowerPoint (.pptx) downloaded' });
+      }
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to export PowerPoint (.pptx) file' });
     } finally {
       setExportingPptx(false);
     }
   };
 
   const handleExportPdf = async () => {
-    const updated = {
-      ...activeProject,
-      pitchDeck: slides,
-      generatedPitchDecksCount: (activeProject.generatedPitchDecksCount || 0) + 1,
-    };
-    exportPitchDeckToPdf(updated);
-    await updateProject(updated, {
-      type: 'pitch_deck',
-      description: `Exported PDF investor deck for ${activeProject.input.startupName}`,
-    });
-    pushToast({ type: 'success', title: 'Pitch Deck PDF downloaded' });
+    try {
+      const updated = {
+        ...activeProject,
+        pitchDeck: slides,
+        generatedPitchDecksCount: (activeProject.generatedPitchDecksCount || 0) + 1,
+      };
+      exportPitchDeckToPdf(updated);
+      const ok = await updateProject(updated, {
+        type: 'pitch_deck',
+        description: `Exported PDF investor deck for ${activeProject.input.startupName}`,
+      });
+      if (ok) {
+        pushToast({ type: 'success', title: 'Pitch Deck PDF downloaded' });
+      }
+    } catch {
+      pushToast({ type: 'error', title: 'Failed to export Pitch Deck PDF' });
+    }
   };
 
   return (

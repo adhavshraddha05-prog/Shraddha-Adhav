@@ -490,7 +490,12 @@ export function createApiApp() {
   app.set('trust proxy', 1);
   const jsonParser = express.json({ limit: '2mb' });
   app.use((req, res, next) => {
-    if (req.body !== undefined && req.body !== null && typeof req.body === 'object') {
+    if (
+      req.body !== undefined &&
+      req.body !== null &&
+      typeof req.body === 'object' &&
+      !Buffer.isBuffer(req.body)
+    ) {
       (req as Request & { _body?: boolean })._body = true;
       next();
       return;
@@ -1036,13 +1041,74 @@ export function createApiApp() {
   // -------------------------------------------------------------------------
   // Startup Projects & Activity Routes (Protected + RLS Enforced on Supabase)
   // -------------------------------------------------------------------------
+  function normalizeStoredProject(raw: any, rowMeta?: { id?: string; user_id?: string; startup_name?: string; predicted_category?: string; status?: string; created_at?: string; updated_at?: string }) {
+    const parsed = typeof raw === 'string' ? (() => { try { return JSON.parse(raw); } catch { return {}; } })() : (raw || {});
+    const input = parsed.input && typeof parsed.input === 'object' ? parsed.input : {};
+    const analysis = parsed.analysis && typeof parsed.analysis === 'object' ? parsed.analysis : {};
+    const swot = analysis.swot && typeof analysis.swot === 'object' ? analysis.swot : {};
+
+    return {
+      ...parsed,
+      id: String(parsed.id || rowMeta?.id || ''),
+      userId: String(parsed.userId || rowMeta?.user_id || ''),
+      input: {
+        startupName: String(input.startupName || rowMeta?.startup_name || 'Untitled Startup'),
+        description: String(input.description || ''),
+        problemStatement: String(input.problemStatement || ''),
+        proposedSolution: String(input.proposedSolution || ''),
+        targetAudience: String(input.targetAudience || ''),
+        industry: String(input.industry || rowMeta?.predicted_category || 'B2B SaaS & AI'),
+        location: String(input.location || ''),
+        estimatedInvestment: Number(input.estimatedInvestment) || 50000,
+        revenueModel: String(input.revenueModel || 'B2B SaaS Subscription'),
+        productPricing: Number(input.productPricing) || 49,
+        existingCompetitors: String(input.existingCompetitors || ''),
+        uniqueFeatures: String(input.uniqueFeatures || ''),
+        customerValidation: String(input.customerValidation || ''),
+      },
+      analysis: {
+        ...analysis,
+        summary: String(analysis.summary || ''),
+        predictedCategory: String(analysis.predictedCategory || rowMeta?.predicted_category || input.industry || 'B2B SaaS & AI'),
+        categoryConfidence: Number.isFinite(Number(analysis.categoryConfidence)) ? Number(analysis.categoryConfidence) : 0,
+        categoryDistribution: Array.isArray(analysis.categoryDistribution) ? analysis.categoryDistribution : [],
+        marketPotentialScore: Number.isFinite(Number(analysis.marketPotentialScore)) ? Number(analysis.marketPotentialScore) : 0,
+        feasibilityScore: Number.isFinite(Number(analysis.feasibilityScore)) ? Number(analysis.feasibilityScore) : 0,
+        financialViabilityScore: Number.isFinite(Number(analysis.financialViabilityScore)) ? Number(analysis.financialViabilityScore) : 0,
+        investorReadinessScore: Number.isFinite(Number(analysis.investorReadinessScore)) ? Number(analysis.investorReadinessScore) : 0,
+        riskLevel: analysis.riskLevel || 'Moderate',
+        verdict: String(analysis.verdict || ''),
+        mlFeatureVector: Array.isArray(analysis.mlFeatureVector) ? analysis.mlFeatureVector : [],
+        dimensionScores: Array.isArray(analysis.dimensionScores) ? analysis.dimensionScores : [],
+        similarStartups: Array.isArray(analysis.similarStartups) ? analysis.similarStartups : [],
+        competitors: Array.isArray(analysis.competitors) ? analysis.competitors : [],
+        swot: {
+          strengths: Array.isArray(swot.strengths) ? swot.strengths : [],
+          weaknesses: Array.isArray(swot.weaknesses) ? swot.weaknesses : [],
+          opportunities: Array.isArray(swot.opportunities) ? swot.opportunities : [],
+          threats: Array.isArray(swot.threats) ? swot.threats : [],
+        },
+        recommendations: Array.isArray(analysis.recommendations) ? analysis.recommendations : [],
+        roadmap: Array.isArray(analysis.roadmap) ? analysis.roadmap : [],
+      },
+      checklist: Array.isArray(parsed.checklist) ? parsed.checklist : [],
+      scoreHistory: Array.isArray(parsed.scoreHistory) ? parsed.scoreHistory : [],
+      pitchDeck: Array.isArray(parsed.pitchDeck) ? parsed.pitchDeck : [],
+      generatedPitchDecksCount: Number(parsed.generatedPitchDecksCount) || 0,
+      interviewHistory: Array.isArray(parsed.interviewHistory) ? parsed.interviewHistory : [],
+      status: parsed.status || rowMeta?.status || 'Active',
+      createdAt: String(parsed.createdAt || rowMeta?.created_at || new Date().toISOString()),
+      updatedAt: String(rowMeta?.updated_at || parsed.updatedAt || new Date().toISOString()),
+    };
+  }
+
   app.get('/api/projects', requireSession, async (req: AuthedRequest, res) => {
     if (req.supabaseUser && req.supabaseClient) {
       const uid = req.supabaseUser.id;
       const [projRes, actRes] = await Promise.all([
         req.supabaseClient
           .from('startup_projects')
-          .select('payload, updated_at')
+          .select('id, user_id, startup_name, predicted_category, status, payload, created_at, updated_at')
           .eq('user_id', uid)
           .order('updated_at', { ascending: false }),
         req.supabaseClient
@@ -1065,7 +1131,7 @@ export function createApiApp() {
         return;
       }
 
-      const projects = (projRes.data || []).map((row: any) => row.payload);
+      const projects = (projRes.data || []).map((row: any) => normalizeStoredProject(row.payload, row));
       const activities = (actRes.data || []).map((row: any) => ({
         id: row.id,
         type: row.type,
@@ -1081,6 +1147,7 @@ export function createApiApp() {
     const uid = req.authUser!.id;
     const userProjects = store.projects
       .filter((p) => p.userId === uid)
+      .map((p) => normalizeStoredProject(p))
       .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     const userActivities = store.activities[uid] || [];
     res.json({ projects: userProjects, activities: userActivities });
@@ -1088,26 +1155,34 @@ export function createApiApp() {
 
   app.post('/api/projects', verifyMutationCsrf, requireSession, async (req: AuthedRequest, res) => {
     const project = req.body?.project;
-    if (!project || !project.id || !project.input?.startupName) {
-      res.status(400).json({ error: 'Invalid startup project payload.' });
+    if (
+      !project ||
+      !project.id ||
+      !String(project.input?.startupName || '').trim() ||
+      !String(project.analysis?.predictedCategory || '').trim()
+    ) {
+      res.status(400).json({ error: 'Invalid startup project payload: startup name and ML analysis results are required.' });
       return;
     }
 
     if (req.supabaseUser && req.supabaseClient) {
       const uid = req.supabaseUser.id;
       const now = new Date().toISOString();
-      const saved = { ...project, userId: uid, updatedAt: now };
+      const saved = normalizeStoredProject({ ...project, userId: uid, updatedAt: now });
 
-      const { error: insertErr } = await req.supabaseClient.from('startup_projects').insert({
-        id: saved.id,
-        user_id: uid,
-        startup_name: saved.input.startupName,
-        predicted_category: saved.analysis?.predictedCategory || 'Startup',
-        status: saved.status || 'Active',
-        payload: saved,
-        created_at: saved.createdAt || now,
-        updated_at: now,
-      });
+      const { error: insertErr } = await req.supabaseClient.from('startup_projects').upsert(
+        {
+          id: saved.id,
+          user_id: uid,
+          startup_name: saved.input.startupName,
+          predicted_category: saved.analysis.predictedCategory,
+          status: saved.status || 'Active',
+          payload: saved,
+          created_at: saved.createdAt || now,
+          updated_at: now,
+        },
+        { onConflict: 'id' }
+      );
 
       if (insertErr) {
         if (isMissingSchemaError(insertErr)) {
@@ -1126,7 +1201,7 @@ export function createApiApp() {
         user_id: uid,
         type: 'analysis',
         project_name: saved.input.startupName,
-        description: `Analyzed concept in ${saved.analysis?.predictedCategory || 'Startup'} (${saved.analysis?.investorReadinessScore || 0}/100 readiness)`,
+        description: `Analyzed concept in ${saved.analysis.predictedCategory} (${saved.analysis.investorReadinessScore}/100 readiness)`,
         created_at: now,
       };
       await req.supabaseClient.from('activity_logs').insert(actEntry);
@@ -1152,15 +1227,15 @@ export function createApiApp() {
 
     const store = ensureStore();
     const uid = req.authUser!.id;
-    const saved = { ...project, userId: uid };
-    store.projects.unshift(saved);
+    const saved = normalizeStoredProject({ ...project, userId: uid });
+    store.projects = [saved, ...store.projects.filter((p) => p.id !== saved.id)];
 
     const list = store.activities[uid] || [];
     list.unshift({
       id: `act_${crypto.randomUUID()}`,
       type: 'analysis',
       projectName: saved.input.startupName,
-      description: `Analyzed concept in ${saved.analysis?.predictedCategory || 'Startup'} (${saved.analysis?.investorReadinessScore || 0}/100 readiness)`,
+      description: `Analyzed concept in ${saved.analysis.predictedCategory} (${saved.analysis.investorReadinessScore}/100 readiness)`,
       timestamp: new Date().toISOString(),
     });
     store.activities[uid] = list.slice(0, 30);
@@ -1183,6 +1258,13 @@ export function createApiApp() {
         .maybeSingle();
 
       if (existingRes.error) {
+        if (isMissingSchemaError(existingRes.error)) {
+          res.status(503).json({
+            error: 'Supabase tables not initialized. Run supabase/schema.sql in your Supabase SQL Editor.',
+            code: 'SCHEMA_MISSING',
+          });
+          return;
+        }
         res.status(500).json({ error: existingRes.error.message });
         return;
       }
@@ -1192,19 +1274,19 @@ export function createApiApp() {
       }
 
       const now = new Date().toISOString();
-      const updated = {
-        ...existingRes.data.payload,
-        ...project,
+      const updated = normalizeStoredProject({
+        ...(existingRes.data.payload || {}),
+        ...(project || {}),
         id,
         userId: uid,
         updatedAt: now,
-      };
+      });
 
       const { error: updErr } = await req.supabaseClient
         .from('startup_projects')
         .update({
-          startup_name: updated.input?.startupName || 'Startup',
-          predicted_category: updated.analysis?.predictedCategory || 'Startup',
+          startup_name: updated.input.startupName,
+          predicted_category: updated.analysis.predictedCategory,
           status: updated.status || 'Active',
           payload: updated,
           updated_at: now,

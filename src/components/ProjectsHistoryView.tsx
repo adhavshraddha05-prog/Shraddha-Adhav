@@ -3,7 +3,7 @@ import { ExternalLink, Search, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
 
 export const ProjectsHistoryView: React.FC = () => {
-  const { projects, setActiveProjectId, setRoute, deleteProject } = useApp();
+  const { projects, projectsLoading, setActiveProjectId, setRoute, deleteProject } = useApp();
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
 
@@ -78,7 +78,13 @@ export const ProjectsHistoryView: React.FC = () => {
         </div>
       </div>
 
-      {filtered.length === 0 ? (
+      {projectsLoading ? (
+        <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5 animate-pulse">
+          {[1, 2, 3].map((n) => (
+            <div key={n} className="h-52 rounded-2xl bg-slate-200 dark:bg-slate-800/70" />
+          ))}
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B1026] p-10 text-center">
           <p className="text-sm text-slate-500 dark:text-slate-400">
             No matching startup projects found.

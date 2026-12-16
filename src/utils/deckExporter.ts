@@ -3,11 +3,15 @@ import { jsPDF } from 'jspdf';
 import type { StartupProject } from '../types/startup.ts';
 
 export async function exportPitchDeckToPptx(project: StartupProject): Promise<void> {
+  const safeName = (project.input?.startupName || 'Startup').trim();
+  const safeCategory = (project.analysis?.predictedCategory || project.input?.industry || 'Technology').trim();
+  const slides = Array.isArray(project.pitchDeck) ? project.pitchDeck : [];
+
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_16x9';
   pptx.author = 'PitchPilot AI';
-  pptx.title = `${project.input.startupName} — Investor Pitch Deck`;
-  pptx.subject = project.analysis.predictedCategory;
+  pptx.title = `${safeName} — Investor Pitch Deck`;
+  pptx.subject = safeCategory;
 
   const bgDark = '0B1026';
   const cardBg = '131B3A';
@@ -16,7 +20,7 @@ export async function exportPitchDeckToPptx(project: StartupProject): Promise<vo
   const textWhite = 'F8FAFC';
   const textMuted = '94A3B8';
 
-  for (const slideData of project.pitchDeck) {
+  for (const slideData of slides) {
     const slide = pptx.addSlide();
     slide.background = { color: bgDark };
 
@@ -31,7 +35,7 @@ export async function exportPitchDeckToPptx(project: StartupProject): Promise<vo
 
     // Header brand & slide number
     slide.addText(
-      `${project.input.startupName.toUpperCase()}  |  ${project.analysis.predictedCategory}`,
+      `${safeName.toUpperCase()}  |  ${safeCategory}`,
       {
         x: 0.6,
         y: 0.3,
@@ -44,7 +48,7 @@ export async function exportPitchDeckToPptx(project: StartupProject): Promise<vo
       }
     );
 
-    slide.addText(`Slide ${slideData.slideNumber} / ${project.pitchDeck.length}`, {
+    slide.addText(`Slide ${slideData.slideNumber} / ${slides.length}`, {
       x: 8.0,
       y: 0.3,
       w: 1.4,
@@ -56,7 +60,7 @@ export async function exportPitchDeckToPptx(project: StartupProject): Promise<vo
     });
 
     // Title
-    slide.addText(slideData.title, {
+    slide.addText(slideData.title || 'Slide', {
       x: 0.6,
       y: 0.72,
       w: 8.8,
@@ -68,7 +72,7 @@ export async function exportPitchDeckToPptx(project: StartupProject): Promise<vo
     });
 
     // Subtitle
-    slide.addText(slideData.subtitle, {
+    slide.addText(slideData.subtitle || '', {
       x: 0.6,
       y: 1.28,
       w: 8.8,
@@ -111,7 +115,7 @@ export async function exportPitchDeckToPptx(project: StartupProject): Promise<vo
       line: { color: '1E293B', width: 1 },
     });
 
-    const bulletItems = slideData.bullets.map((b) => ({
+    const bulletItems = (slideData.bullets || []).map((b) => ({
       text: b,
       options: {
         bullet: { code: '2022' },
@@ -147,16 +151,20 @@ export async function exportPitchDeckToPptx(project: StartupProject): Promise<vo
     }
   }
 
-  const fileName = `${project.input.startupName.replace(/[^a-z0-9]+/gi, '_')}_PitchDeck.pptx`;
+  const fileName = `${safeName.replace(/[^a-z0-9]+/gi, '_')}_PitchDeck.pptx`;
   await pptx.writeFile({ fileName });
 }
 
 export function exportPitchDeckToPdf(project: StartupProject): void {
+  const safeName = (project.input?.startupName || 'Startup').trim();
+  const safeCategory = (project.analysis?.predictedCategory || project.input?.industry || 'Technology').trim();
+  const slides = Array.isArray(project.pitchDeck) ? project.pitchDeck : [];
+
   const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
 
-  project.pitchDeck.forEach((slide, index) => {
+  slides.forEach((slide, index) => {
     if (index > 0) doc.addPage();
 
     // Midnight navy background
@@ -171,23 +179,23 @@ export function exportPitchDeckToPdf(project: StartupProject): void {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(10);
     doc.setTextColor(34, 211, 238);
-    doc.text(`${project.input.startupName.toUpperCase()}  |  ${project.analysis.predictedCategory}`, 48, 42);
+    doc.text(`${safeName.toUpperCase()}  |  ${safeCategory}`, 48, 42);
 
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(148, 163, 184);
-    doc.text(`Slide ${slide.slideNumber} of ${project.pitchDeck.length}`, pageWidth - 48, 42, { align: 'right' });
+    doc.text(`Slide ${slide.slideNumber} of ${slides.length}`, pageWidth - 48, 42, { align: 'right' });
 
     // Slide Title
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(26);
     doc.setTextColor(248, 250, 252);
-    doc.text(slide.title, 48, 86);
+    doc.text(slide.title || 'Slide', 48, 86);
 
     // Subtitle
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(13);
     doc.setTextColor(148, 163, 184);
-    doc.text(slide.subtitle, 48, 112);
+    doc.text(slide.subtitle || '', 48, 112);
 
     let y = 140;
     if (slide.metricHighlight) {
@@ -211,7 +219,7 @@ export function exportPitchDeckToPdf(project: StartupProject): void {
     doc.setFontSize(13);
     doc.setTextColor(226, 232, 240);
 
-    for (const bullet of slide.bullets) {
+    for (const bullet of slide.bullets || []) {
       const wrapped = doc.splitTextToSize(`•  ${bullet}`, pageWidth - 144);
       doc.text(wrapped, 68, bulletY);
       bulletY += wrapped.length * 19 + 12;
@@ -223,7 +231,7 @@ export function exportPitchDeckToPdf(project: StartupProject): void {
     doc.text('PitchPilot AI — Investor Pitch Deck Export', 48, pageHeight - 28);
   });
 
-  const fileName = `${project.input.startupName.replace(/[^a-z0-9]+/gi, '_')}_PitchDeck.pdf`;
+  const fileName = `${safeName.replace(/[^a-z0-9]+/gi, '_')}_PitchDeck.pdf`;
   doc.save(fileName);
 }
 
@@ -239,18 +247,24 @@ export function exportFullReportToPdf(project: StartupProject): void {
     }
   };
 
+  const safeName = (project.input?.startupName || 'Startup').trim();
+  const safeCategory = (project.analysis?.predictedCategory || project.input?.industry || 'Technology').trim();
+  const safeConfidence = Number.isFinite(Number(project.analysis?.categoryConfidence))
+    ? Number(project.analysis.categoryConfidence)
+    : 0;
+
   // Header Banner
   doc.setFillColor(15, 23, 42);
   doc.rect(0, 0, pageWidth, 96, 'F');
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(20);
   doc.setTextColor(248, 250, 252);
-  doc.text(`${project.input.startupName} — Venture Validation Report`, 42, 44);
+  doc.text(`${safeName} — Venture Validation Report`, 42, 44);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
   doc.setTextColor(148, 163, 184);
   doc.text(
-    `Category: ${project.analysis.predictedCategory} (${project.analysis.categoryConfidence}% ML Confidence)  |  Risk: ${project.analysis.riskLevel}`,
+    `Category: ${safeCategory} (${safeConfidence}% ML Confidence)  |  Risk: ${project.analysis?.riskLevel || 'Moderate'}`,
     42,
     68
   );
@@ -266,11 +280,12 @@ export function exportFullReportToPdf(project: StartupProject): void {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
   doc.setTextColor(51, 65, 85);
-  const summaryLines = doc.splitTextToSize(project.analysis.summary, pageWidth - 84);
+  const summaryText = project.analysis?.summary || project.input?.description || 'Venture validation summary.';
+  const summaryLines = doc.splitTextToSize(summaryText, pageWidth - 84);
   doc.text(summaryLines, 42, y);
   y += summaryLines.length * 14 + 14;
 
-  const scoreLine = `Investor Readiness: ${project.analysis.investorReadinessScore}/100   |   Feasibility: ${project.analysis.feasibilityScore}/100   |   Market Potential: ${project.analysis.marketPotentialScore}/100   |   Financial Viability: ${project.analysis.financialViabilityScore}/100`;
+  const scoreLine = `Investor Readiness: ${project.analysis?.investorReadinessScore ?? 0}/100   |   Feasibility: ${project.analysis?.feasibilityScore ?? 0}/100   |   Market Potential: ${project.analysis?.marketPotentialScore ?? 0}/100   |   Financial Viability: ${project.analysis?.financialViabilityScore ?? 0}/100`;
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(79, 70, 229);
   doc.text(scoreLine, 42, y);
@@ -288,10 +303,10 @@ export function exportFullReportToPdf(project: StartupProject): void {
   doc.setFontSize(10);
   doc.setTextColor(51, 65, 85);
   const finLines = [
-    `Initial Capital: $${project.financialParams.initialCapital.toLocaleString()}  |  Recommended Seed Ask: $${project.financialSummary.recommendedSeedAsk.toLocaleString()}`,
-    `LTV: $${project.financialSummary.ltv.toLocaleString()}  |  CAC: $${project.financialSummary.cac.toLocaleString()}  |  LTV:CAC Ratio: ${project.financialSummary.ltvCacRatio}x`,
-    `Break-Even: ${project.financialSummary.breakEvenMonth ? `Month ${project.financialSummary.breakEvenMonth}` : 'Post-Month 24'} (${project.financialSummary.breakEvenCustomers} customers)  |  Runway: ${project.financialSummary.runwayMonths} months`,
-    `Projected Year 1 ARR: $${project.financialSummary.projectedArrYear1.toLocaleString()}  |  Year 2 ARR: $${project.financialSummary.projectedArrYear2.toLocaleString()}`,
+    `Initial Capital: $${(project.financialParams?.initialCapital ?? 0).toLocaleString()}  |  Recommended Seed Ask: $${(project.financialSummary?.recommendedSeedAsk ?? 0).toLocaleString()}`,
+    `LTV: $${(project.financialSummary?.ltv ?? 0).toLocaleString()}  |  CAC: $${(project.financialSummary?.cac ?? 0).toLocaleString()}  |  LTV:CAC Ratio: ${project.financialSummary?.ltvCacRatio ?? 0}x`,
+    `Break-Even: ${project.financialSummary?.breakEvenMonth ? `Month ${project.financialSummary.breakEvenMonth}` : 'Post-Month 24'} (${project.financialSummary?.breakEvenCustomers ?? 0} customers)  |  Runway: ${project.financialSummary?.runwayMonths ?? 0} months`,
+    `Projected Year 1 ARR: $${(project.financialSummary?.projectedArrYear1 ?? 0).toLocaleString()}  |  Year 2 ARR: $${(project.financialSummary?.projectedArrYear2 ?? 0).toLocaleString()}`,
   ];
   for (const line of finLines) {
     doc.text(line, 42, y);
@@ -309,7 +324,7 @@ export function exportFullReportToPdf(project: StartupProject): void {
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
-  for (const match of project.analysis.similarStartups) {
+  for (const match of project.analysis?.similarStartups || []) {
     ensureSpace(44);
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(30, 41, 59);
@@ -334,13 +349,13 @@ export function exportFullReportToPdf(project: StartupProject): void {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
   doc.setTextColor(51, 65, 85);
-  for (const rec of project.analysis.recommendations) {
+  for (const rec of project.analysis?.recommendations || []) {
     ensureSpace(32);
     const wrapped = doc.splitTextToSize(`• ${rec}`, pageWidth - 84);
     doc.text(wrapped, 42, y);
     y += wrapped.length * 14 + 6;
   }
 
-  const fileName = `${project.input.startupName.replace(/[^a-z0-9]+/gi, '_')}_Validation_Report.pdf`;
+  const fileName = `${safeName.replace(/[^a-z0-9]+/gi, '_')}_Validation_Report.pdf`;
   doc.save(fileName);
 }

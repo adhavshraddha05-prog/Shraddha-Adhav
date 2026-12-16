@@ -66,7 +66,7 @@ export const FinancialLabView: React.FC = () => {
         Math.max(32, Math.round(summary.ltvCacRatio * 18 + (summary.runwayMonths >= 15 ? 24 : 10)))
       );
 
-      await updateProject(
+      const ok = await updateProject(
         {
           ...activeProject,
           financialParams: params,
@@ -93,7 +93,9 @@ export const FinancialLabView: React.FC = () => {
           description: `Updated financial model (${summary.ltvCacRatio}x LTV:CAC, ${summary.runwayMonths} mo runway)`,
         }
       );
-      pushToast({ type: 'success', title: 'Financial model saved to project' });
+      if (ok) {
+        pushToast({ type: 'success', title: 'Financial model saved to project' });
+      }
     } finally {
       setSaving(false);
     }
