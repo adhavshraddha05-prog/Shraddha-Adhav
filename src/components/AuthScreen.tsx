@@ -1,14 +1,25 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, KeyRound, Lock, Mail, Sparkles, User } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
+import { isSupabaseConfigured, supabase } from '../lib/supabase.ts';
 import { AiOrbCanvas } from './AiOrbCanvas.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 
 type AuthMode = 'login' | 'register' | 'forgot' | 'reset';
 
 export const AuthScreen: React.FC = () => {
-  const { setRoute, loginUser, registerUser, enterDemoMode, pushToast } = useApp();
-  const [mode, setMode] = useState<AuthMode>('login');
+  const {
+    setRoute,
+    loginUser,
+    registerUser,
+    enterDemoMode,
+    pushToast,
+    supabaseReady,
+    recoveryMode,
+    clearRecoveryMode,
+  } = useApp();
+
+  const [mode, setMode] = useState<AuthMode>(recoveryMode ? 'reset' : 'login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -16,12 +27,20 @@ export const AuthScreen: React.FC = () => {
   const [company, setCompany] = useState('');
   const [resetCode, setResetCode] = useState('');
   const [previewResetHint, setPreviewResetHint] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (recoveryMode) {
+      setMode('reset');
+    }
+  }, [recoveryMode]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setInfoNotice(null);
     setLoading(true);
 
     try {
@@ -30,16 +49,33 @@ export const AuthScreen: React.FC = () => {
         if (!res.ok) setError(res.error || 'Login failed');
       } else if (mode === 'register') {
         const res = await registerUser({ name, email, password, role, company });
-        if (!res.ok) setError(res.error || 'Registration failed');
+        if (!res.ok) {
+          setError(res.error || 'Registration failed');
+        } else if (res.requiresEmailVerification) {
+          setInfoNotice(
+            `Account created for ${email}. Please check your email inbox and click the confirmation link before signing in.`
+          );
+          setMode('login');
+          setPassword('');
+        }
       } else if (mode === 'forgot') {
         const resp = await fetch('/api/auth/forgot-password', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'PitchPilot' },
           body: JSON.stringify({ email }),
         });
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          setError(data.error || 'Could not generate reset code.');
+          setError(data.error || 'Could not start password recovery.');
+        } else if (data.mode === 'supabase_email') {
+          setInfoNotice(
+            data.message || 'Password reset email sent. Click the link in your inbox to set a new password.'
+          );
+          pushToast({
+            type: 'info',
+            title: 'Password reset link sent',
+            description: 'Open the recovery link sent to your email.',
+          });
         } else {
           setPreviewResetHint(data.previewResetCode || null);
           setMode('reset');
@@ -52,15 +88,43 @@ export const AuthScreen: React.FC = () => {
           });
         }
       } else if (mode === 'reset') {
+        if (isSupabaseConfigured && supabase) {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData.session?.access_token) {
+            const { error: updErr } = await supabase.auth.updateUser({ password });
+            if (updErr) {
+              setError(updErr.message);
+            } else {
+              clearRecoveryMode();
+              pushToast({ type: 'success', title: 'Password updated. You can now access your workspace.' });
+              setMode('login');
+              setPassword('');
+            }
+            return;
+          }
+        }
+
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'PitchPilot',
+        };
+        if (isSupabaseConfigured && supabase) {
+          const { data: s } = await supabase.auth.getSession();
+          if (s.session?.access_token) {
+            headers['Authorization'] = `Bearer ${s.session.access_token}`;
+          }
+        }
+
         const resp = await fetch('/api/auth/reset-password', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'PitchPilot' },
+          headers,
           body: JSON.stringify({ email, code: resetCode, newPassword: password }),
         });
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           setError(data.error || 'Password reset failed.');
         } else {
+          clearRecoveryMode();
           pushToast({ type: 'success', title: 'Password updated. You can sign in now.' });
           setMode('login');
           setPassword('');
@@ -130,8 +194,14 @@ export const AuthScreen: React.FC = () => {
             <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
               {mode === 'login' && 'Access your saved startup validations, financial models, and pitch decks.'}
               {mode === 'register' && 'Start tracking startup validation milestones and investor readiness.'}
-              {mode === 'forgot' && 'Enter your account email to generate a 6-digit recovery code.'}
-              {mode === 'reset' && 'Enter the 6-digit recovery code and choose a new password.'}
+              {mode === 'forgot' &&
+                (supabaseReady
+                  ? 'Enter your email address to receive a password recovery link.'
+                  : 'Enter your account email to generate a 6-digit recovery code.')}
+              {mode === 'reset' &&
+                (supabaseReady
+                  ? 'Choose a new password for your authenticated recovery session.'
+                  : 'Enter the 6-digit recovery code and choose a new password.')}
             </p>
           </div>
 
@@ -158,6 +228,12 @@ export const AuthScreen: React.FC = () => {
           {error && (
             <div className="mb-5 p-3.5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-sm text-rose-600 dark:text-rose-300">
               {error}
+            </div>
+          )}
+
+          {infoNotice && (
+            <div className="mb-5 p-3.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-sm text-emerald-700 dark:text-emerald-300">
+              {infoNotice}
             </div>
           )}
 
@@ -214,24 +290,26 @@ export const AuthScreen: React.FC = () => {
               </>
             )}
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Email Address
-              </label>
-              <div className="relative">
-                <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                <input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="founder@startup.com"
-                  className="w-full pl-10 pr-4 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
+            {!(mode === 'reset' && supabaseReady) && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Email Address
+                </label>
+                <div className="relative">
+                  <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="founder@startup.com"
+                    className="w-full pl-10 pr-4 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
-            {mode === 'reset' && (
+            {mode === 'reset' && !supabaseReady && (
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                   6-Digit Reset Code
@@ -261,6 +339,7 @@ export const AuthScreen: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setError(null);
+                        setInfoNotice(null);
                         setMode('forgot');
                       }}
                       className="text-xs font-medium text-indigo-600 dark:text-cyan-400 hover:underline"
@@ -296,7 +375,9 @@ export const AuthScreen: React.FC = () => {
                 : mode === 'register'
                 ? 'Create Account'
                 : mode === 'forgot'
-                ? 'Send Reset Code'
+                ? supabaseReady
+                  ? 'Send Reset Link'
+                  : 'Send Reset Code'
                 : 'Update Password'}
             </button>
           </form>
@@ -309,6 +390,7 @@ export const AuthScreen: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setError(null);
+                    setInfoNotice(null);
                     setMode('register');
                   }}
                   className="font-semibold text-indigo-600 dark:text-cyan-400 hover:underline"
@@ -323,6 +405,7 @@ export const AuthScreen: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setError(null);
+                    setInfoNotice(null);
                     setMode('login');
                   }}
                   className="font-semibold text-indigo-600 dark:text-cyan-400 hover:underline"

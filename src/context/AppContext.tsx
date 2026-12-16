@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { createInitialDemoWorkspace } from '../data/demoProjects.ts';
+import { isSupabaseConfigured, supabase } from '../lib/supabase.ts';
 import type { ActivityItem, StartupProject, UserProfile } from '../types/startup.ts';
 
 export type AppRoute =
@@ -30,6 +31,9 @@ interface AppContextValue {
   authLoading: boolean;
   isDemoMode: boolean;
   geminiAvailable: boolean;
+  supabaseReady: boolean;
+  recoveryMode: boolean;
+  clearRecoveryMode: () => void;
   projects: StartupProject[];
   projectsLoading: boolean;
   activities: ActivityItem[];
@@ -48,7 +52,12 @@ interface AppContextValue {
     password: string;
     role: string;
     company: string;
-  }) => Promise<{ ok: boolean; error?: string; verificationCode?: string }>;
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    verificationCode?: string;
+    requiresEmailVerification?: boolean;
+  }>;
   logoutUser: () => Promise<void>;
   verifyEmail: (code?: string) => Promise<boolean>;
   updateProfile: (payload: { name: string; role: string; company: string; bio: string }) => Promise<boolean>;
@@ -70,6 +79,14 @@ async function apiFetch(url: string, options: RequestInit = {}) {
   if (typeof options.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+
+  if (isSupabaseConfigured && supabase && !headers.has('Authorization')) {
+    const { data } = await supabase.auth.getSession();
+    if (data.session?.access_token) {
+      headers.set('Authorization', `Bearer ${data.session.access_token}`);
+    }
+  }
+
   return fetch(url, { ...options, headers, credentials: 'include' });
 }
 
@@ -83,6 +100,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [authLoading, setAuthLoading] = useState(true);
   const [isDemoMode, setIsDemoMode] = useState(false);
   const [geminiAvailable, setGeminiAvailable] = useState(false);
+  const [supabaseReady, setSupabaseReady] = useState(isSupabaseConfigured);
+  const [recoveryMode, setRecoveryMode] = useState(false);
   const [projects, setProjects] = useState<StartupProject[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [activities, setActivities] = useState<ActivityItem[]>([]);
@@ -94,11 +113,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setToasts((prev) => [...prev, { ...toast, id }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, 5000);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const clearRecoveryMode = useCallback(() => {
+    setRecoveryMode(false);
   }, []);
 
   useEffect(() => {
@@ -150,25 +173,83 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setProjects(list);
         setActivities(Array.isArray(data.activities) ? data.activities : []);
         setActiveProjectId(list[0]?.id ?? null);
+      } else {
+        const errData = await res.json().catch(() => null);
+        if (errData?.code === 'SCHEMA_MISSING') {
+          pushToast({
+            type: 'error',
+            title: 'Database Setup Required',
+            description: 'Run supabase/schema.sql in your Supabase SQL Editor to enable project persistence.',
+          });
+        }
       }
     } finally {
       setProjectsLoading(false);
     }
-  }, []);
+  }, [pushToast]);
+
+  // Listen for Supabase auth state changes (including PASSWORD_RECOVERY & token refresh)
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryMode(true);
+        setRoute('auth');
+        pushToast({
+          type: 'info',
+          title: 'Reset your password',
+          description: 'Enter a new password to complete account recovery.',
+        });
+      } else if (event === 'SIGNED_OUT') {
+        if (localStorage.getItem(DEMO_FLAG_KEY) !== 'true') {
+          setUser(null);
+          setProjects([]);
+          setActivities([]);
+        }
+      } else if (event === 'SIGNED_IN' && session?.user && !recoveryMode) {
+        const meta = session.user.user_metadata || {};
+        setUser({
+          id: session.user.id,
+          name: String(meta.name || session.user.email?.split('@')[0] || 'Founder'),
+          email: session.user.email || '',
+          role: String(meta.role || 'Startup Founder'),
+          company: String(meta.company || ''),
+          bio: String(meta.bio || ''),
+          emailVerified: Boolean(session.user.email_confirmed_at),
+          authProvider: 'supabase',
+          createdAt: session.user.created_at || new Date().toISOString(),
+        });
+      }
+    });
+
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, [pushToast, recoveryMode]);
 
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const [aiRes, authRes] = await Promise.all([
+        const [aiRes, sbSessionRes] = await Promise.all([
           fetch('/api/ai/status').catch(() => null),
-          apiFetch('/api/auth/me').catch(() => null),
+          isSupabaseConfigured && supabase ? supabase.auth.getSession().catch(() => null) : Promise.resolve(null),
         ]);
 
         if (mounted && aiRes && aiRes.ok) {
           const aiData = await aiRes.json();
           setGeminiAvailable(Boolean(aiData.geminiConfigured));
+          if (typeof aiData.supabaseConfigured === 'boolean') {
+            setSupabaseReady(aiData.supabaseConfigured || isSupabaseConfigured);
+          }
         }
+
+        const activeSbToken = sbSessionRes?.data?.session?.access_token;
+        const authRes = await apiFetch('/api/auth/me', {
+          headers: activeSbToken ? { Authorization: `Bearer ${activeSbToken}` } : undefined,
+        }).catch(() => null);
 
         if (mounted && authRes && authRes.ok) {
           const authData = await authRes.json();
@@ -176,7 +257,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setUser(authData.user);
             setIsDemoMode(false);
             await fetchServerProjects();
-            setRoute('dashboard');
+            if (!window.location.hash.includes('type=recovery')) {
+              setRoute('dashboard');
+            }
             return;
           }
         }
@@ -240,12 +323,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           method: 'POST',
           body: JSON.stringify({ email, password }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           return { ok: false, error: data.error || 'Login failed.' };
         }
+
+        if (isSupabaseConfigured && supabase && data.session?.access_token && data.session?.refresh_token) {
+          await supabase.auth.setSession({
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+          });
+        }
+
         localStorage.removeItem(DEMO_FLAG_KEY);
         setIsDemoMode(false);
+        setRecoveryMode(false);
         setUser(data.user);
         await fetchServerProjects();
         setRoute('dashboard');
@@ -265,10 +357,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           return { ok: false, error: data.error || 'Registration failed.' };
         }
+
+        if (data.requiresEmailVerification) {
+          pushToast({
+            type: 'info',
+            title: 'Verify your email',
+            description: `We sent a confirmation link to ${payload.email}. Verify your email before signing in.`,
+          });
+          return { ok: true, requiresEmailVerification: true };
+        }
+
+        if (isSupabaseConfigured && supabase && data.session?.access_token && data.session?.refresh_token) {
+          await supabase.auth.setSession({
+            access_token: data.session.access_token,
+            refresh_token: data.session.refresh_token,
+          });
+        }
+
         localStorage.removeItem(DEMO_FLAG_KEY);
         setIsDemoMode(false);
         setUser(data.user);
@@ -279,7 +388,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         pushToast({
           type: 'success',
           title: 'Account created',
-          description: 'Verify your email anytime from Profile or the workspace banner.',
+          description: 'Your founder workspace is ready.',
         });
         return { ok: true, verificationCode: data.verificationCode };
       } catch {
@@ -292,9 +401,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const logoutUser = useCallback(async () => {
     if (!isDemoMode) {
       await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => null);
+      if (isSupabaseConfigured && supabase) {
+        await supabase.auth.signOut().catch(() => null);
+      }
     }
     localStorage.removeItem(DEMO_FLAG_KEY);
     setIsDemoMode(false);
+    setRecoveryMode(false);
     setUser(null);
     setProjects([]);
     setActivities([]);
@@ -313,7 +426,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!res.ok) return false;
       const data = await res.json();
       setUser(data.user);
-      pushToast({ type: 'success', title: 'Email verified successfully' });
+      if (data.verificationEmailSent) {
+        pushToast({ type: 'info', title: 'Verification email sent. Check your inbox.' });
+      } else {
+        pushToast({ type: 'success', title: 'Email verified successfully' });
+      }
       return true;
     },
     [isDemoMode, pushToast]
@@ -330,7 +447,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         method: 'PATCH',
         body: JSON.stringify(payload),
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        pushToast({ type: 'error', title: err.error || 'Failed to update profile' });
+        return false;
+      }
       const data = await res.json();
       setUser(data.user);
       pushToast({ type: 'success', title: 'Profile updated' });
@@ -371,9 +492,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setProjects((prev) => [data.project, ...prev]);
         setActivities(data.activities || []);
         setActiveProjectId(data.project.id);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        pushToast({
+          type: 'error',
+          title: 'Could not save startup project',
+          description: err.error || 'Please verify your Supabase session and schema.',
+        });
       }
     },
-    [isDemoMode, persistDemoLocal]
+    [isDemoMode, persistDemoLocal, pushToast]
   );
 
   const updateProject = useCallback(
@@ -411,9 +539,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const data = await res.json();
         setProjects((prev) => prev.map((p) => (p.id === project.id ? data.project : p)));
         if (Array.isArray(data.activities)) setActivities(data.activities);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        pushToast({ type: 'error', title: err.error || 'Failed to update project' });
       }
     },
-    [isDemoMode, persistDemoLocal]
+    [isDemoMode, persistDemoLocal, pushToast]
   );
 
   const deleteProject = useCallback(
@@ -463,6 +594,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         authLoading,
         isDemoMode,
         geminiAvailable,
+        supabaseReady,
+        recoveryMode,
+        clearRecoveryMode,
         projects,
         projectsLoading,
         activities,

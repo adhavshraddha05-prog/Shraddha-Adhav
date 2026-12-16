@@ -125,7 +125,7 @@ export const ProfileView: React.FC = () => {
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
             <div className="text-slate-500 dark:text-slate-400">Storage Mode</div>
             <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
-              {isDemoMode ? 'LocalStorage Demo Mode' : isSupabaseConfigured ? 'Supabase + Local Session' : 'Express Persistent Store'}
+              {isDemoMode ? 'LocalStorage Demo Mode' : isSupabaseConfigured ? 'Supabase PostgreSQL (RLS)' : 'Express Persistent Store'}
             </div>
           </div>
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
